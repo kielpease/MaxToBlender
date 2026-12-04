@@ -9,6 +9,7 @@ from pathlib import Path
 from urllib.parse import unquote
 
 import bpy
+from bpy_extras.object_utils import world_to_camera_view
 from mathutils import Matrix, Vector
 
 
@@ -37,6 +38,8 @@ def parse_package(path):
                 package["renderer"] = fields[0]
             elif tag == "VIEWPORT":
                 package["viewport"] = {"type": fields[0], "matrix": vector(fields[1:])}
+            elif tag == "SHOT_CAMERA":
+                package["shot_camera"] = fields[0]
             elif tag == "LAYER":
                 name, parent, hidden, frozen = fields
                 package["layers"][name] = (parent, hidden == "true", frozen == "true")
@@ -83,6 +86,15 @@ def parse_package(path):
                 node["splines"][-1]["knots"].append((fields[0].lstrip("#"), fields[1].lstrip("#"), coords[:3], coords[3:6], coords[6:9]))
             elif tag == "PROFILE":
                 node["profile"][fields[0]] = fields[1]
+            elif tag == "SHOT_PROP":
+                node.setdefault("shot_properties", {})[fields[0].lstrip("#").lower()] = fields[1]
+            elif tag == "SHOT_TARGET":
+                node["shot_target"] = fields[0]
+            elif tag == "SHOT_COLOR":
+                node["shot_color"] = vector(fields)
+            elif tag == "LIGHT_LINK":
+                scope, state, *targets = fields
+                node["light_links"] = (scope, state, targets)
             elif tag == "MATERIAL":
                 node["material"] = fields
             elif tag == "SUBMAT":
@@ -332,17 +344,23 @@ def spline_maker_profile_api():
 def apply_spline_maker_profile(obj, node, unit, profile_api, report):
     """Add a live rectangular profile without making the add-on a hard dependency."""
     if profile_api is None:
+        add_note(report, "fallback", "Spline add-on unavailable. The editable curve and Max profile settings were retained.", node["source_id"])
         report["spline_profile_fallbacks"] = report.get("spline_profile_fallbacks", 0) + 1
         return
     profile = node["profile"]
-    rectangular = profile.get("render_viewport_rectangular", "false").lower() == "true"
+    viewport_enabled = profile.get("render_displayRenderMesh", "false").lower() == "true"
+    render_enabled = profile.get("render_renderable", "false").lower() == "true"
+    use_viewport_dimensions = profile.get("render_useViewportSettings", "false").lower() == "true"
+    prefix = "render_viewport_" if viewport_enabled and use_viewport_dimensions else "render_"
+    rectangular = profile.get(f"{prefix}rectangular", "false").lower() == "true"
     if not rectangular:
         add_note(report, "unsupported", "Max spline profile is not a supported rectangular profile.", node["source_id"])
         report["spline_profile_fallbacks"] = report.get("spline_profile_fallbacks", 0) + 1
         return
+    modifier = None
     try:
-        height = float(profile["render_viewport_length"]) * unit
-        width = float(profile["render_viewport_width"]) * unit
+        height = float(profile[f"{prefix}length"]) * unit
+        width = float(profile[f"{prefix}width"]) * unit
         if height <= 0 or width <= 0:
             raise ValueError("Max spline profile dimensions must be positive")
         if obj.data.bevel_depth or obj.data.extrude:
@@ -351,11 +369,21 @@ def apply_spline_maker_profile(obj, node, unit, profile_api, report):
         profile_api.profile_input(modifier, "Shape").value = "Rectangle"
         profile_api.profile_input(modifier, "Height").value = height
         profile_api.profile_input(modifier, "Width").value = width
+        modifier.show_viewport = viewport_enabled
+        modifier.show_render = render_enabled
+        if viewport_enabled and render_enabled and use_viewport_dimensions and any(
+            profile.get(f"render_viewport_{field}") != profile.get(f"render_{field}")
+            for field in ("rectangular", "length", "width", "angle", "angle2")
+        ):
+            add_note(report, "approximation", "The live modifier uses viewport dimensions in both contexts; "
+                     "the separate Max render profile is retained as metadata.", node["source_id"])
         obj["max_spline_profile_addon"] = "spline_maker"
         obj["max_spline_profile_shape"] = "Rectangle"
         obj["max_spline_profile_dimensions_m"] = json.dumps({"height": height, "width": width})
         report["spline_profiles_applied"] = report.get("spline_profiles_applied", 0) + 1
     except (KeyError, TypeError, ValueError, RuntimeError, AttributeError) as error:
+        if modifier is not None:
+            obj.modifiers.remove(modifier)
         add_note(report, "fallback", f"Spline Profile modifier was not applied: {error}", node["source_id"])
         report["spline_profile_fallbacks"] = report.get("spline_profile_fallbacks", 0) + 1
 
@@ -423,6 +451,78 @@ def clear_startup_scene(scene):
         scene.collection.children.unlink(child)
 
 
+def shot_data(node, unit, report):
+    props = node.get("shot_properties", {})
+    handle, name = node["source_id"], node["name"]
+    if node["class"].lower() == "physical" and props:
+        sensor = float(props["film_width_mm"])
+        angle = math.radians(float(props["fov"]))
+        if sensor <= 0 or not 0 < angle < math.pi:
+            raise ValueError("Invalid Physical Camera sensor or field of view")
+        camera = bpy.data.cameras.new(name)
+        camera.sensor_fit = "HORIZONTAL"
+        camera.sensor_width = sensor
+        camera.lens = sensor / (2 * math.tan(angle / 2))
+        camera.clip_end = float(props["clip_far"]) * unit
+        if props.get("clip_on") == "true":
+            camera.clip_start = max(0.0001, float(props["clip_near"]) * unit)
+        camera.dof.use_dof = False
+        add_note(report, "approximation", "Effective lens matches the reported horizontal field of view. "
+                 "Physical exposure, focus effects, lens shift, tilt and distortion remain source metadata.", handle)
+        return camera
+    if node["class"].lower() == "vraylight" and props and props.get("type") in {"0", "2"}:
+        plane = props["type"] == "0"
+        light = bpy.data.lights.new(name, "AREA" if plane else "POINT")
+        if plane:
+            light.shape = "RECTANGLE"
+            light.size = float(props["sizelength"]) * unit
+            light.size_y = float(props["sizewidth"]) * unit
+        else:
+            light.shadow_soft_size = float(props["size0"]) * unit
+        rgb = node.get("shot_color", (255, 255, 255))
+        srgb = [min(1, max(0, value / 255)) for value in rgb]
+        light.color = [value / 12.92 if value <= 0.04045 else ((value + 0.055) / 1.055) ** 2.4
+                       for value in srgb]
+        light.energy = max(0, float(props["multiplier"])) * 100
+        light.use_nodes = True
+        emission = next(node for node in light.node_tree.nodes if node.type == "EMISSION")
+        emission.inputs["Strength"].default_value = 1.0 if props.get("on") == "true" else 0.0
+        light.use_shadow = props.get("castshadows") == "true"
+        add_note(report, "approximation", "Preview energy is 100 W per source multiplier with no photometric calibration. "
+                 "Renderer-specific light contributions and linked settings remain source metadata."
+                 + ("" if plane else " A point light with a shadow radius approximates the V-Ray sphere."), handle)
+        return light
+    if node["category"].lower() in {"camera", "light"}:
+        add_note(report, "unsupported", "An empty retains this camera or light transform and available source metadata.", handle)
+    return None
+
+
+def link_light(obj, node, objects, report):
+    properties = node.get("shot_properties", {})
+    if properties.get("light_excl_layers", "#()") != "#()" or properties.get("light_excl_objectids"):
+        add_note(report, "unsupported", "V-Ray layer linking was retained as source metadata.", node["source_id"])
+    if "light_links" not in node:
+        return
+    scope, state, targets = node["light_links"]
+    obj["max_light_links"] = json.dumps({"scope": scope, "state": state, "targets": targets})
+    if obj.type != "LIGHT" or scope not in {"1", "2", "3"} or state not in {"INCLUDE", "EXCLUDE"} or not targets:
+        add_note(report, "failure", "The source object linking list could not be represented.", node["source_id"])
+        return
+    if any(target not in objects for target in targets):
+        add_note(report, "failure", "A light linking target is missing from the imported scene.", node["source_id"])
+        return
+    for attribute, label, scopes in (("receiver_collection", "Receivers", {"1", "3"}),
+                                     ("blocker_collection", "Shadow Blockers", {"2", "3"})):
+        if scope not in scopes:
+            continue
+        collection = bpy.data.collections.new(f"{obj.name} - {label}")
+        for handle in dict.fromkeys(targets):
+            collection.objects.link(objects[handle])
+        for member in collection.collection_objects:
+            member.light_linking.link_state = state
+        setattr(obj.light_linking, attribute, collection)
+
+
 def build(package, report):
     scene = bpy.context.scene
     clear_startup_scene(scene)
@@ -457,6 +557,8 @@ def build(package, report):
                 if not node["splines"]:
                     raise ValueError("No spline contours were extracted")
                 data = curve_from_node(node, unit)
+            elif node["category"].lower() in {"camera", "light"}:
+                data = shot_data(node, unit, report)
             obj = bpy.data.objects.new(node["name"], data)
             collection = layers.get(node["layer"]) or scene.collection
             collection.objects.link(obj)
@@ -474,6 +576,14 @@ def build(package, report):
             obj["max_group_member"] = node["group_member"]
             obj["max_modifiers"] = json.dumps(node["modifiers"], ensure_ascii=False)
             obj["max_profile"] = json.dumps(node["profile"], ensure_ascii=False)
+            if "shot_properties" in node:
+                obj["max_shot_properties"] = json.dumps(node["shot_properties"], ensure_ascii=False)
+            if "shot_target" in node:
+                obj["max_target_source_id"] = node["shot_target"]
+            if obj.type == "LIGHT":
+                visible = node["shot_properties"].get("invisible") != "true"
+                obj.visible_camera = visible
+                obj.visible_transmission = visible
             obj.hide_render = node["hidden"]
             obj.hide_select = node["frozen"]
             if obj.name != node["name"]:
@@ -485,6 +595,11 @@ def build(package, report):
                 profile.parent = obj
                 profile.hide_render = True
                 apply_spline_maker_profile(profile, node, unit, profile_api, report)
+            elif node["kind"] == "curve" and any(
+                node["profile"].get(key, "false").lower() == "true"
+                for key in ("render_renderable", "render_displayRenderMesh")
+            ):
+                apply_spline_maker_profile(obj, node, unit, profile_api, report)
         except (ValueError, KeyError, RuntimeError) as error:
             add_note(report, "failure", str(error), handle)
 
@@ -507,6 +622,33 @@ def build(package, report):
             obj.matrix_world = world
     bpy.context.view_layer.update()
     for handle, obj in objects.items():
+        node = package["nodes"][handle]
+        if node["category"].lower() == "light":
+            link_light(obj, node, objects, report)
+        target_id = node.get("shot_target")
+        if obj.type != "CAMERA" or not target_id:
+            continue
+        target = objects.get(target_id)
+        if target is None:
+            add_note(report, "failure", "The camera target is missing.", handle)
+            continue
+        if target.type == "EMPTY":
+            target.empty_display_type = "CUBE"
+            target.empty_display_size = 0.1016 if scene.unit_settings.system == "IMPERIAL" else 0.1
+        constraint = obj.constraints.new("TRACK_TO")
+        constraint.name = "Max Camera Target"
+        constraint.target = target
+        constraint.track_axis = "TRACK_NEGATIVE_Z"
+        constraint.up_axis = "UP_Y"
+    bpy.context.view_layer.update()
+    if "shot_camera" in package:
+        camera = objects.get(package["shot_camera"])
+        if camera is not None and camera.type == "CAMERA":
+            scene.camera = camera
+            scene.render.engine = "CYCLES"
+        else:
+            add_note(report, "failure", "The source viewport camera could not be assigned.", package["shot_camera"])
+    for handle, obj in objects.items():
         obj.hide_set(package["nodes"][handle]["hidden"])
     for obj in bpy.data.objects:
         if "max_profile_source_id" in obj:
@@ -517,6 +659,11 @@ def validate(package, report):
     settings = package["scene"]
     unit = float(settings[0])
     scene = bpy.context.scene
+    if "shot_camera" in package:
+        if scene.camera is None or scene.camera.get("max_source_id") != package["shot_camera"]:
+            add_note(report, "failure", "The selected Max shot camera was not retained.")
+        else:
+            report["shot_camera"] = scene.camera.name
     if (scene.frame_start, scene.frame_end) != tuple(round(float(value)) for value in settings[4:6]):
         add_note(report, "failure", "Frame range differs.")
     if abs(scene.frame_current_final - float(settings[6])) > 0.00001:
@@ -562,6 +709,51 @@ def validate(package, report):
         if (obj.get("max_group_head"), obj.get("max_group_member")) != (node["group_head"], node["group_member"]):
             add_note(report, "failure", "Group membership flags differ.", handle)
         source = source_matrix(node["matrix"], unit)
+        props = node.get("shot_properties", {})
+        if obj.type == "CAMERA":
+            target_id = node.get("shot_target")
+            if target_id:
+                constraint = obj.constraints.get("Max Camera Target")
+                if constraint is None or constraint.target != objects.get(target_id):
+                    add_note(report, "failure", "Camera target constraint was not retained.", handle)
+            horizontal = math.tan(math.radians(float(props["fov"])) / 2)
+            aspect = float(settings[8]) * float(settings[10]) / float(settings[9])
+            error = 0.0
+            for u, v in ((0.0, 0.0), (0.5, 0.5), (1.0, 1.0), (0.15, 0.8)):
+                local = Vector(((2 * u - 1) * horizontal, (2 * v - 1) * horizontal / aspect, -1))
+                point = world_to_camera_view(scene, obj, source @ local)
+                error = max(error, abs(point.x - u) * int(settings[8]), abs(point.y - v) * int(settings[9]))
+            report["max_camera_projection_error_px"] = max(report.get("max_camera_projection_error_px", 0), error)
+            if error > 0.1:
+                add_note(report, "failure", "Camera framing exceeds 0.1 px on the source field-of-view probes.", handle)
+        elif obj.type == "LIGHT":
+            visible = props.get("invisible") != "true"
+            if (obj.visible_camera, obj.visible_transmission) != (visible, visible):
+                add_note(report, "failure", "The light ray visibility differs from its source setting.", handle)
+            expected_power = max(0, float(props["multiplier"])) * 100
+            expected_strength = 1.0 if props.get("on") == "true" else 0.0
+            emission = next((node for node in obj.data.node_tree.nodes if node.type == "EMISSION"), None)
+            if (not math.isclose(obj.data.energy, expected_power, abs_tol=1e-6) or emission is None
+                    or emission.inputs["Strength"].default_value != expected_strength):
+                add_note(report, "failure", "Light power or node strength differs from the source mapping.", handle)
+            if obj.data.type == "AREA":
+                error = max(abs(obj.data.size - float(props["sizelength"]) * unit),
+                            abs(obj.data.size_y - float(props["sizewidth"]) * unit))
+            else:
+                error = abs(obj.data.shadow_soft_size - float(props["size0"]) * unit)
+            report["max_light_dimension_error_m"] = max(report.get("max_light_dimension_error_m", 0), error)
+            if error > POSITION_TOLERANCE_M:
+                add_note(report, "failure", "Light dimensions differ from the source settings.", handle)
+            scope, state, targets = node.get("light_links", ("", "", []))
+            for collection, scopes in ((obj.light_linking.receiver_collection, {"1", "3"}),
+                                       (obj.light_linking.blocker_collection, {"2", "3"})):
+                actual = {
+                    member.get("max_source_id"): entry.light_linking.link_state
+                    for member, entry in zip(collection.objects, collection.collection_objects, strict=True)
+                } if collection is not None else {}
+                expected = dict.fromkeys(targets, state) if scope in scopes else {}
+                if actual != expected:
+                    add_note(report, "failure", "Saved light or shadow linking differs from the Max object list.", handle)
         world = world_matrices[handle]
         max_pivot = (world.translation - source.translation).length
         report["max_pivot_error_m"] = max(report["max_pivot_error_m"], max_pivot)
@@ -624,6 +816,8 @@ def validate(package, report):
     report["imported_nodes"] = len(objects)
     report["mesh_nodes"] = sum(obj.type == "MESH" for obj in objects.values())
     report["curve_nodes"] = sum(obj.type == "CURVE" for obj in objects.values()) + len(profiles)
+    report["camera_nodes"] = sum(obj.type == "CAMERA" for obj in objects.values())
+    report["light_nodes"] = sum(obj.type == "LIGHT" for obj in objects.values())
     report["shared_mesh_groups"] = sum(1 for mesh in bpy.data.meshes if mesh.users > 1)
 
 
@@ -647,7 +841,7 @@ def main():
     report["max_batch_exit_code"] = options.max_exit_code
     if options.max_exit_code:
         add_note(report, "warning", "Max Batch returned a nonzero code after completing extraction. See max.log.")
-    add_note(report, "unsupported", "This slice captures one frame. Animation and renderer settings are deferred.")
+    add_note(report, "unsupported", "This static import captures one frame. Advanced renderer settings are deferred.")
     if any("material" in node for node in package["nodes"].values()):
         add_note(report, "unsupported", "Material placeholders preserve slots and face IDs. Shader appearance is deferred.")
     for asset in package["assets"]:

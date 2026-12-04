@@ -162,6 +162,29 @@ fn extractNode node stream =
     format "MATRIX" to:stream
     for row in #(tm.row1, tm.row2, tm.row3, tm.row4) do xyz row stream
     format "\n" to:stream
+    if category == camera or category == light do (
+        for key in getPropNames base do (
+            local value = try (getProperty base key) catch (undefined)
+            if value != undefined do format "SHOT_PROP\t%\t%\n" (field key) (field value) to:stream
+        )
+        local target = try (node.target) catch (undefined)
+        if target != undefined do format "SHOT_TARGET\t%\n" target.handle to:stream
+        if category == light do (
+            local rgb = try (base.color) catch (undefined)
+            if rgb != undefined do format "SHOT_COLOR\t%\t%\t%\n" rgb.r rgb.g rgb.b to:stream
+            local included = try (node.includeList) catch (undefined)
+            local excluded = try (node.excludeList) catch (undefined)
+            local scope = try (node.inclExclType) catch (undefined)
+            if included != undefined or (excluded != undefined and excluded.count > 0) do (
+                local state = if included != undefined then "INCLUDE" else "EXCLUDE"
+                local links = if included != undefined then included else excluded
+                format "LIGHT_LINK\t%\t%" scope state to:stream
+                for targetNode in links do
+                    format "\t%" (if isValidNode targetNode then targetNode.handle else 0) to:stream
+                format "\n" to:stream
+            )
+        )
+    )
     for modifier in node.modifiers do format "MODIFIER\t%\n" (field (classOf modifier)) to:stream
     if node.material != undefined do (
         local mat = node.material
@@ -191,9 +214,7 @@ fn extractNode node stream =
             writeEvaluated node inversePivot stream
         )
         "empty": (
-            if category == light or category == camera then
-                note stream "unsupported" "Renderer-specific data deferred. An empty preserves the node and transform."
-            else if category != helper and classOf base != Targetobject then
+            if category != light and category != camera and category != helper and classOf base != Targetobject then
                 note stream "unsupported" "Converted to a hierarchy placeholder."
         )
     )
@@ -214,6 +235,8 @@ format "SCENE\t%\t%\t%\t%\t%\t%\t%\t%\t%\t%\t%\n" \
     ((animationRange.start as float) / ticksPerFrame) ((animationRange.end as float) / ticksPerFrame) ((sliderTime as float) / ticksPerFrame) \
     frameRate renderWidth renderHeight renderPixelAspect to:stream
 format "RENDERER\t%\n" (field (classOf renderers.current)) to:stream
+local shotCamera = try (viewport.getCamera()) catch (undefined)
+if shotCamera != undefined do format "SHOT_CAMERA\t%\n" shotCamera.handle to:stream
 try (
     if viewport.getType() == #view_persp do (
         local viewTM = viewport.getTM()

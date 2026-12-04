@@ -41,8 +41,8 @@ The Phase 0 and Milestone 1 reference configuration uses the owner's home machin
 0. Confirm scope and versions; audit representative files; test extraction and transport.
 1. Vertical slice: simple equipment and floorplan geometry, scene settings, layers, groups, pivots, instances, UVs and material IDs; validation and fallback.
 2. Animated AHU and wall splines: controllers, links, animation, profile integration, collapsed poly fallback.
-3. Core and legacy materials/maps, asset collection and visual comparisons.
-4. Lighting/linking, cameras, environment, AO/matte and render settings.
+3. Camera placement and basic lighting. The AHU shot, editable camera targets, native lights and object-level light/shadow linking are complete for the tested scope. Camera framing, lens and output geometry, light placement and dimensions, and a neutral clay comparison were verified. Renderer-dependent differences are recorded in the decision log.
+4. Core and legacy materials/maps, asset collection and visual comparisons. Use the verified shot as a reference. Continue with advanced lighting and rendering, including environment/HDRI, V-Ray layer linking, photometric calibration, exposure, and AO/matte passes.
 5. Particle Flow and remaining audited high-value features.
 6. Batch conversion, resumability, packaging and artist acceptance. Introduce batch smoke tests earlier; don't wait until the end.
 7. Optional reusable asset library and workflow analytics.
