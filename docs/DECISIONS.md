@@ -72,3 +72,32 @@ For new decisions record date, status, question, decision, rationale, alternativ
 - **Changed and tested.** Source-hidden objects now use Blender's per-view-layer eye toggle instead of the global viewport disable. The saved Maui file contains 16 separate hidden wall curves, three hidden wall meshes, and both hidden generator meshes. After reopening the revised file, all 21 could be revealed and selected individually. Maui, AHU, and bracket reimports passed validation.
 
 - **Owner review.** The owner confirmed that the Maui wall splines look good in the revised scene and that the AHU geometry, gizmos, parenting, collections, and hierarchies look good in Blender.
+
+### 2026-12-04 — Work-machine smoke-test fixture
+
+- **Accepted.** Use `VAV_3_MSTR_03.max` as a work-machine smoke-test fixture only. It does not replace or expand the formal Milestone 1 acceptance fixtures.
+- **Rationale.** The scene is available on the work laptop and is suitable for checking execution, output reopening, and dependency reporting, but it has not been audited against the MS1 geometry, hierarchy, spline, and instance acceptance cases.
+- **Verification planned.** Run the existing converter with the work installation of 3ds Max 2026.2, V-Ray 7 Update 2 Hotfix 1 (7.20.02 build 00000), and the installed Blender executable. Record conversion status, Max exit code/logs, Blender reopen success, unresolved dependencies, and source-hash preservation.
+- **Tested.** On the work laptop, extraction completed with Max batch exit code 0 and 610 nodes; Blender 5.2.5 LTS imported 610 nodes (516 meshes, 95 curves) and successfully reopened the generated `.blend`. Maximum measured vertex error was 0.01526 mm and maximum pivot error was 0.000534 mm. The source hash was preserved and the report contained no Max error lines.
+- **Observed dependencies and approximations.** The report lists eight asset records, including unresolved HDRI/bitmap paths and Substance render-script entries. Renderer-specific data, evaluated-geometry fallbacks, curve/profile approximations, UV W-component loss, bridged-polygon triangulation, and other unsupported/approximated cases are recorded in the report; this smoke test is not formal MS1 fixture acceptance.
+
+### 2026-12-04 — Optional Spline Profile integration
+
+- **Accepted.** The Blender importer may use the installed `spline_maker` add-on for supported Max renderable rectangular profiles. The add-on remains optional; native editable curves and preserved Max profile metadata remain the fallback when it is unavailable or the profile is unsupported.
+- **Rationale.** The work laptop has Spline 1.1.0 installed for Blender 5.2.5. Its profile implementation accepts native Bézier curves and creates an editable Geometry Nodes profile modifier, but it exposes no stable public conversion API.
+- **Changed.** The importer now capability-detects `spline_maker.profile`, applies Width/Height from supported Max rectangular profile fields, stores the applied add-on metadata, and records availability/application/fallback counts in the conversion report.
+- **Tested.** Reimported the existing work-machine package with Blender 5.2.5. The add-on was detected, the scene reopened, validation passed, and seven non-rectangular profile nodes were explicitly retained as fallback. No importer failures occurred. A positive rectangular-profile fixture comparison remains required before claiming dimensional equivalence.
+
+### 2026-12-04 — Saved perspective viewport state
+
+- **Proposed and implemented.** The extractor can emit a separate `VIEWPORT` record for a Max `#view_persp` transform, and the importer restores it into Blender 3D View areas without changing the render camera.
+- **Tested limitation.** The work-machine batch extraction of `VAV_3_MSTR_03.max` produced no `VIEWPORT` record even though the scene is open interactively in Max. Geometry conversion and Blender reopen passed, but saved perspective restoration is not yet verified. The report now records this as `not_tested` rather than silently falling back.
+- **Next verification.** Run the viewport extraction against a fixture where Max Batch demonstrably exposes the saved interactive viewport, or add a separately approved interactive-Max extraction path. Do not claim this feature is complete until the resulting `.blend` opens at the expected perspective position.
+
+### 2026-12-04 — Blender startup configuration
+
+- **Accepted.** The converter uses the user's current Blender startup configuration by default, including the startup scene, workspace, preferences and enabled extensions. `-FactoryStartup` remains available for clean-room, reproducible conversions.
+- **Rationale.** The installed Spline extension and the user's preferred opening workspace are part of the intended work-machine workflow. Factory startup is useful for controlled validation but prevents those settings from participating in normal scene creation.
+- **Verification.** Run a fresh conversion with the default options and confirm the resulting `.blend` opens with the user's expected workspace/extension state. Use `-FactoryStartup` for formal fixture comparisons when startup-state differences would confound results.
+- **Tested.** The default-startup work-machine regression passed on `VAV_3_MSTR_03.max`: Blender 5.2.5 reopened the output, imported 610/610 nodes, detected the Spline extension, returned no Max error lines, and preserved the source SHA-256. The report still marks saved perspective viewport restoration as `not_tested` because Max Batch supplied no viewport transform.
+- **Correction tested.** The first default-startup run still reset the startup scene because the importer called `read_factory_settings(use_empty=True)`. The importer now clears only startup-scene objects and collections, preserving the startup screens/workspaces. A fresh run passed validation and the saved `.blend` retained the user's workspace/screen set, including the `Main` workspace and multiple 3D View areas.

@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory)][string] $Source,
     [Parameter(Mandatory)][string] $OutputDirectory,
     [string] $MaxBatch = 'C:\Program Files\Autodesk\3ds Max 2026\3dsmaxbatch.exe',
-    [string] $Blender = 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe'
+    [string] $Blender = 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe',
+    [switch] $FactoryStartup
 )
 
 $ErrorActionPreference = 'Stop'
@@ -56,7 +57,11 @@ try {
     if ($maxExit -ne 0) {
         Write-Warning "3ds Max returned $maxExit after writing the extraction completion marker. See max.log."
     }
-    & $blenderExe -b --factory-startup --python-exit-code 1 --python $importer -- $package $blend $report "--max-exit-code=$maxExit"
+    $blenderArgs = @('-b')
+    if ($FactoryStartup) { $blenderArgs += '--factory-startup' }
+    $blenderArgs += @('--python-exit-code', '1', '--python', $importer, '--',
+        $package, $blend, $report, "--max-exit-code=$maxExit")
+    & $blenderExe @blenderArgs
     $blenderExit = $LASTEXITCODE
     if (Test-Path -LiteralPath $report -PathType Leaf) {
         $result = Get-Content -LiteralPath $report -Raw | ConvertFrom-Json

@@ -1,6 +1,7 @@
 """Import and validate a version 1 MaxToBlender package in Blender."""
 
 import argparse
+import importlib
 import json
 import math
 import sys
@@ -20,7 +21,7 @@ def vector(fields):
 
 
 def parse_package(path):
-    package = {"nodes": {}, "layers": {}, "assets": [], "notes": []}
+    package = {"nodes": {}, "layers": {}, "assets": [], "notes": [], "viewport": None}
     node = None
     with path.open(encoding="utf-8-sig") as stream:
         if stream.readline().rstrip("\r\n") != "MAXTOBLENDER\t1":
@@ -34,6 +35,8 @@ def parse_package(path):
                 package["scene"] = fields
             elif tag == "RENDERER":
                 package["renderer"] = fields[0]
+            elif tag == "VIEWPORT":
+                package["viewport"] = {"type": fields[0], "matrix": vector(fields[1:])}
             elif tag == "LAYER":
                 name, parent, hidden, frozen = fields
                 package["layers"][name] = (parent, hidden == "true", frozen == "true")
@@ -304,6 +307,59 @@ def curve_from_node(node, unit):
     return curve
 
 
+def spline_maker_profile_api():
+    """Return the optional Spline add-on profile API when it is installed."""
+    try:
+        return importlib.import_module("spline_maker.profile")
+    except (ImportError, ModuleNotFoundError):
+        pass
+    extension_root = Path(bpy.utils.user_resource("EXTENSIONS"))
+    candidates = (extension_root / "user_default" / "spline_maker",
+                  Path(bpy.utils.user_resource("SCRIPTS")) / "addons" / "spline_maker")
+    for directory in candidates:
+        if not (directory / "__init__.py").is_file():
+            continue
+        parent = str(directory.parent)
+        if parent not in sys.path:
+            sys.path.insert(0, parent)
+        try:
+            return importlib.import_module("spline_maker.profile")
+        except (ImportError, ModuleNotFoundError):
+            continue
+    return None
+
+
+def apply_spline_maker_profile(obj, node, unit, profile_api, report):
+    """Add a live rectangular profile without making the add-on a hard dependency."""
+    if profile_api is None:
+        report["spline_profile_fallbacks"] = report.get("spline_profile_fallbacks", 0) + 1
+        return
+    profile = node["profile"]
+    rectangular = profile.get("render_viewport_rectangular", "false").lower() == "true"
+    if not rectangular:
+        add_note(report, "unsupported", "Max spline profile is not a supported rectangular profile.", node["source_id"])
+        report["spline_profile_fallbacks"] = report.get("spline_profile_fallbacks", 0) + 1
+        return
+    try:
+        height = float(profile["render_viewport_length"]) * unit
+        width = float(profile["render_viewport_width"]) * unit
+        if height <= 0 or width <= 0:
+            raise ValueError("Max spline profile dimensions must be positive")
+        if obj.data.bevel_depth or obj.data.extrude:
+            raise ValueError("Curve already has native bevel or extrusion")
+        modifier = profile_api.add_profile(obj, bpy.context.scene)
+        profile_api.profile_input(modifier, "Shape").value = "Rectangle"
+        profile_api.profile_input(modifier, "Height").value = height
+        profile_api.profile_input(modifier, "Width").value = width
+        obj["max_spline_profile_addon"] = "spline_maker"
+        obj["max_spline_profile_shape"] = "Rectangle"
+        obj["max_spline_profile_dimensions_m"] = json.dumps({"height": height, "width": width})
+        report["spline_profiles_applied"] = report.get("spline_profiles_applied", 0) + 1
+    except (KeyError, TypeError, ValueError, RuntimeError, AttributeError) as error:
+        add_note(report, "fallback", f"Spline Profile modifier was not applied: {error}", node["source_id"])
+        report["spline_profile_fallbacks"] = report.get("spline_profile_fallbacks", 0) + 1
+
+
 def same_mesh_data(first, second, unit):
     fields = ("edges", "faces", "face_ids", "smoothing", "maps", "material", "submaterials")
     return (all(first.get(field) == second.get(field) for field in fields)
@@ -332,9 +388,44 @@ def configure_scene(scene, settings, renderer):
     return float(unit)
 
 
+def configure_last_perspective_view(package, scene, report):
+    """Restore Max's saved perspective viewport without changing the render camera."""
+    viewport = package.get("viewport")
+    if not viewport or viewport.get("type", "").lstrip("#") != "view_persp":
+        report["last_perspective_view_restored"] = False
+        add_note(report, "not_tested", "Max did not provide a saved interactive perspective viewport transform in batch extraction.")
+        return
+    matrix = source_matrix(viewport["matrix"], float(package["scene"][0]))
+    scene["max_last_perspective_view_matrix"] = json.dumps(list(sum((list(row) for row in matrix), [])))
+    scene["max_last_perspective_view_type"] = viewport["type"]
+    restored = 0
+    for screen in bpy.data.screens:
+        for area in screen.areas:
+            if area.type != "VIEW_3D":
+                continue
+            region_3d = area.spaces.active.region_3d
+            region_3d.view_perspective = "PERSP"
+            region_3d.view_location = matrix.translation
+            region_3d.view_rotation = matrix.to_quaternion()
+            region_3d.view_distance = 0.0
+            restored += 1
+    report["last_perspective_view_restored"] = restored > 0
+    report["last_perspective_view_areas"] = restored
+
+
+def clear_startup_scene(scene):
+    """Remove startup-scene content without resetting user workspaces or screens."""
+    for obj in list(bpy.data.objects):
+        bpy.data.objects.remove(obj, do_unlink=True)
+    for collection in list(bpy.data.collections):
+        bpy.data.collections.remove(collection)
+    for child in list(scene.collection.children):
+        scene.collection.children.unlink(child)
+
+
 def build(package, report):
-    bpy.ops.wm.read_factory_settings(use_empty=True)
     scene = bpy.context.scene
+    clear_startup_scene(scene)
     unit = configure_scene(scene, package["scene"], package["renderer"])
     layers = {name: bpy.data.collections.new(name) for name in package["layers"]}
     for name, (parent, hidden, frozen) in package["layers"].items():
@@ -345,6 +436,9 @@ def build(package, report):
         collection["max_layer_frozen"] = frozen
 
     matrices, objects, meshes, materials = {}, {}, {}, {}
+    profile_api = spline_maker_profile_api()
+    report["spline_profile_addon_available"] = profile_api is not None
+    configure_last_perspective_view(package, scene, report)
     for handle, node in package["nodes"].items():
         try:
             data = None
@@ -390,6 +484,7 @@ def build(package, report):
                 profile["max_profile_source_id"] = handle
                 profile.parent = obj
                 profile.hide_render = True
+                apply_spline_maker_profile(profile, node, unit, profile_api, report)
         except (ValueError, KeyError, RuntimeError) as error:
             add_note(report, "failure", str(error), handle)
 

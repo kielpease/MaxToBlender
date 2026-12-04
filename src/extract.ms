@@ -214,6 +214,14 @@ format "SCENE\t%\t%\t%\t%\t%\t%\t%\t%\t%\t%\t%\n" \
     ((animationRange.start as float) / ticksPerFrame) ((animationRange.end as float) / ticksPerFrame) ((sliderTime as float) / ticksPerFrame) \
     frameRate renderWidth renderHeight renderPixelAspect to:stream
 format "RENDERER\t%\n" (field (classOf renderers.current)) to:stream
+try (
+    if viewport.getType() == #view_persp do (
+        local viewTM = viewport.getTM()
+        format "VIEWPORT\t%" (field (viewport.getType())) to:stream
+        for row in #(viewTM.row1, viewTM.row2, viewTM.row3, viewTM.row4) do xyz row stream
+        format "\n" to:stream
+    )
+) catch (note stream "unsupported" ("Perspective viewport state: " + (getCurrentException())))
 for item in missingFiles do note stream "missing" ("File: " + item)
 for item in missingPlugins do note stream "missing_critical" ("Plugin: " + item)
 for item in missingRefs do note stream "missing_critical" ("XRef: " + item)
