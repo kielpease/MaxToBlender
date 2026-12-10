@@ -36,7 +36,7 @@ $customBlend = [Windows.Forms.CheckBox]@{ Text='Choose Blender destination or na
 $toolbar.Controls.Add($customCsv)
 $toolbar.Controls.Add($customBlend)
 
-$settings = [Windows.Forms.TableLayoutPanel]@{ Dock = 'Fill'; ColumnCount = 4; RowCount = 3; Visible=$false }
+$settings = [Windows.Forms.TableLayoutPanel]@{ Dock = 'Fill'; ColumnCount = 4; RowCount = 2; Visible=$false }
 foreach ($width in @(110,0,124,0)) {
     $style = if ($width) { [Windows.Forms.ColumnStyle]::new('Absolute',$width) } else { [Windows.Forms.ColumnStyle]::new('Percent',50) }
     [void]$settings.ColumnStyles.Add($style)
@@ -58,14 +58,11 @@ $max = Add-Setting 0 0 '3ds Max Batch' 'Optional executable path'
 $blender = Add-Setting 0 2 'Blender' 'Optional executable path'
 $material = Add-Setting 1 0 'Material pilot' 'Leave blank to convert supported materials automatically, or enter a comma-separated list of names'
 $bitmap = Add-Setting 1 2 'Bitmap override' 'Optional same-name replacement image for a supported diffuse bitmap'
-$mauiReview = [Windows.Forms.CheckBox]@{ Text='Apply Maui review settings'; AutoSize=$true }
-$settings.Controls.Add($mauiReview, 0, 2)
-$settings.SetColumnSpan($mauiReview, 4)
 $script:advancedOpen = $false
 $advanced.Add_Click({
     $script:advancedOpen = !$script:advancedOpen
     $settings.Visible = $script:advancedOpen
-    $layout.RowStyles[1].Height = if ($script:advancedOpen) { 90 } else { 1 }
+    $layout.RowStyles[1].Height = if ($script:advancedOpen) { 64 } else { 1 }
 })
 
 $grid = [Windows.Forms.DataGridView]@{
@@ -214,7 +211,6 @@ function Start-Batch($mode) {
             blendPath=$blend.path; blendFolder=$blend.folder; sources=$sources
             MaxBatch=$max.Text.Trim(); Blender=$blender.Text.Trim()
             MaterialPilot=$material.Text.Trim(); MaterialBitmap=$bitmap.Text.Trim()
-            MauiReview=$mauiReview.Checked
         } | ConvertTo-Json | Set-Content -LiteralPath $path -Encoding UTF8
         $worker=Join-Path $PSScriptRoot 'src\Run-MaxBatch.ps1'
         $script:process=Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList (

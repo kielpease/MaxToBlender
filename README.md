@@ -35,13 +35,13 @@ Unmapped V-Ray Coat converts to editable Principled Coat Weight, Roughness, IOR,
 
 Supported opaque VRayMtl shaders expose Diffuse Color, Reflection Color, Metalness, Roughness, and Reflection IOR in an editable shader group. Reflection distance and falloff remain source metadata. A VRayLightMtl with a supported VRayDirt Light Color map becomes an Ambient Occlusion and Emission shader. Its radius is converted to Blender units, while the V-Ray falloff and distribution remain source metadata.
 
-The launcher converts a static scene by default. In **Advanced settings**, enable **Apply Maui review settings** for `MauiHPC__MSTR_*.max` files to include the reviewed ACC fan motion and shaders, generator and ACC diffuse colors, and the wall-cap repair. The AHU orientation-constraint fixture uses its separate sample and import scripts.
+The converter automatically applies the verified ACC fan motion and shader mappings, generator and ACC diffuse colors, and wall-cap repair to `MauiHPC__MSTR_05.max`. General launcher conversions capture a static scene. The AHU orientation-constraint fixture uses its separate sample and import scripts.
 
 For the Maui ACC review, use `-AutoMaterials -AnimationPattern 'AirCooledChiller_FanBlades_*' -DiffuseMetalBase 'Metal1_VR,Metal2_VR,Metal3_VR'`. The animation option preserves source keys on supported linear and flat XYZ rotation tracks with constant extrapolation. The material option uses the listed V-Ray materials' diffuse color for Principled Base Color and preserves source Metallic.
 
 To reproduce the approved Maui color comparison, also pass `-LinearVRayDiffuse 'GenOrange,Floor,ACC_Tan,Material #30'`. The option reads the selected unmapped V-Ray diffuse swatches as linear RGB. Textures and reflection colors use their existing color handling.
 
-The launcher preset retains the blue floor mapping by excluding `Floor` from that override. The optional `-RepairWallCaps 'Walls__Poly4'` removes coplanar top-face overlaps on the named mesh and preserves the imported original mesh in the Blender file. When the source V-Ray scene disables GI, the converter sets Cycles Diffuse Bounces to zero. GI-enabled scenes retain the Blender startup setting.
+The automatic Maui settings retain the blue floor mapping by excluding `Floor` from the linear diffuse selection. The optional `-RepairWallCaps 'Walls__Poly4'` removes coplanar top-face overlaps on the named mesh and preserves the imported original mesh in the Blender file. When the source V-Ray scene disables GI, the converter sets Cycles Diffuse Bounces to zero. GI-enabled scenes retain the Blender startup setting.
 
 ## Milestone 1 converter
 

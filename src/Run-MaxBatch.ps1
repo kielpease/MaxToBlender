@@ -47,12 +47,6 @@ foreach ($source in $job.sources) {
             foreach ($key in 'MaxBatch', 'Blender', 'MaterialPilot', 'MaterialBitmap') {
                 if ($job.$key) { $params[$key] = $job.$key }
             }
-            if ($convert -and $job.MauiReview -and $basename -like 'MauiHPC__MSTR_*') {
-                $params.AnimationPattern = 'AirCooledChiller_FanBlades_*'
-                $params.DiffuseMetalBase = 'Metal1_VR,Metal2_VR,Metal3_VR'
-                $params.LinearVRayDiffuse = 'GenOrange,ACC_Tan,Material #30'
-                $params.RepairWallCaps = 'Walls__Poly4'
-            }
             if (!$convert) {
                 $params.Remove('MaterialPilot')
                 $params.Remove('MaterialBitmap')
