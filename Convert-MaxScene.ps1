@@ -9,7 +9,7 @@ param(
     [string] $MaterialBitmap,
     [switch] $AnalyzeOnly,
     [switch] $IncludeAnalysis,
-    [switch] $AutoMaterials,
+    [switch] $AutoMaterials = $true,
     [string] $AnimationPattern,
     [string] $DiffuseMetalBase,
     [string] $LinearVRayDiffuse,
@@ -20,13 +20,6 @@ $ErrorActionPreference = 'Stop'
 $sourceFile = Get-Item -LiteralPath $Source
 if ($sourceFile.PSIsContainer -or $sourceFile.Extension -ne '.max') {
     throw 'Source must be a .max file.'
-}
-if (!$AnalyzeOnly -and $sourceFile.Name -eq 'MauiHPC__MSTR_05.max') {
-    if (!$MaterialPilot) { $AutoMaterials = $true }
-    if (!$AnimationPattern) { $AnimationPattern = 'AirCooledChiller_FanBlades_*' }
-    if (!$DiffuseMetalBase) { $DiffuseMetalBase = 'Metal1_VR,Metal2_VR,Metal3_VR' }
-    if (!$LinearVRayDiffuse) { $LinearVRayDiffuse = 'GenOrange,ACC_Tan,Material #30' }
-    if (!$RepairWallCaps) { $RepairWallCaps = 'Walls__Poly4' }
 }
 if ($MaterialBitmap) {
     if (!$MaterialPilot -and !$AutoMaterials) { throw 'MaterialBitmap requires MaterialPilot or AutoMaterials.' }

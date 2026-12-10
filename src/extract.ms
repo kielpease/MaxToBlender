@@ -46,9 +46,10 @@ fn writeTriangles node pivotInverse stream =
 
 fn writeEulerAnimation node stream =
 (
-    local rotation = node.rotation.controller
+    local rotation = try (node.rotation.controller) catch (undefined)
     if classOf rotation != Euler_XYZ or rotation.axisOrder != 1 then (
-        if isAnimated node do note stream "unsupported" "Selected animation is not a native XYZ Euler track."
+        if (try (rotation.isAnimated) catch (false)) do
+            note stream "unsupported" "Animated rotation controller is not a native XYZ Euler track."
         return false
     )
     local tracks = for axis = 1 to 3 collect (getSubAnim rotation axis).controller
@@ -197,16 +198,18 @@ fn writeMaterialPilot mat stream pilotNames written autoMaterials subID =
     local isVray = classOf mat == VRayMtl
     local isStandard = classOf mat == Standardmaterial
     local isLight = classOf mat == VRayLightMtl
-    if (not autoMaterials and (findItem pilotNames mat.name) == 0) or (not isVray and not isStandard and not isLight) do return false
+    local isArnoldSurface = (classOf mat as string) == "ai_standard_surface"
+    if (not autoMaterials and (findItem pilotNames mat.name) == 0) or
+        (not isVray and not isStandard and not isLight and not isArnoldSurface) do return false
     local id = getHandleByAnim mat
     if subID == undefined then
         format "MATERIAL_REF\t%\n" id to:stream
     else
         format "SUBMAT_REF\t%\t%\n" subID id to:stream
     if appendIfUnique written id do (
-        local diffuseMap = if isVray then mat.texmap_diffuse else if isStandard then mat.diffuseMap else undefined
-        local diffuseEnabled = if isVray then mat.texmap_diffuse_on else if isStandard then mat.diffuseMapEnable else false
-        local diffuseAmount = if isVray then mat.texmap_diffuse_multiplier else if isStandard then mat.diffuseMapAmount else 0
+        local diffuseMap = if isVray then mat.texmap_diffuse else if isStandard then mat.diffuseMap else if isLight then mat.texmap else undefined
+        local diffuseEnabled = if isVray then mat.texmap_diffuse_on else if isStandard then mat.diffuseMapEnable else if isLight then mat.texmap_on else false
+        local diffuseAmount = if isVray then mat.texmap_diffuse_multiplier else if isStandard then mat.diffuseMapAmount else if isLight then 100 else 0
         local bumpMap = if isVray then mat.texmap_bump else if isStandard then mat.bumpMap else undefined
         local glossMap = if isVray then mat.texmap_reflectionGlossiness else undefined
         for key in getPropNames mat do (
@@ -241,8 +244,14 @@ fn writeMaterialPilot mat stream pilotNames written autoMaterials subID =
                 )
                 local isNormal = (map == bumpMap and classOf map == Normal_Bump and map.method == 0 and
                     not map.flipred and not map.swap_rg and (not map.map2on or map.bump_map == undefined))
-                local isCorrection = classOf map == Color_Correction and (map == diffuseMap or map == bumpMap)
-                local bitmapMap = if isNormal then map.normal_map else if isCorrection then map.map else map
+                local corrections = #()
+                local bitmapMap = if isNormal then map.normal_map else map
+                if map == diffuseMap or map == bumpMap do (
+                    while classOf bitmapMap == Color_Correction and corrections.count < 8 do (
+                        append corrections bitmapMap
+                        bitmapMap = bitmapMap.map
+                    )
+                )
                 if classOf bitmapMap == Bitmaptexture and (map == diffuseMap or map == bumpMap or map == glossMap) do (
                     local isBump = map == bumpMap and ((map != diffuseMap and map != glossMap) or
                         matchPattern (getSubTexmapSlotName mat slot) pattern:"*bump*")
@@ -278,10 +287,11 @@ fn writeMaterialPilot mat stream pilotNames written autoMaterials subID =
                         if candidates.count == 1 do resolved = candidates[1]
                     )
                     format "%\t%\t%\t%\t%\t%\t%\t%\t%\n" bitmapTag id slot (field bitmapMap.filename) (field resolved) uv.mapChannel plainUV enabled amount to:stream
-                    if isCorrection do (
-                        for key in getPropNames map do (
-                            local value = try (getProperty map key) catch (undefined)
-                            if value != undefined do format "MATERIAL_BITMAP_CORRECTION\t%\t%\t%\t%\n" id bitmapTag (field key) (field value) to:stream
+                    if corrections.count > 0 do for index = corrections.count to 1 by -1 do (
+                        local correction = corrections[index]
+                        for key in getPropNames correction do (
+                            local value = try (getProperty correction key) catch (undefined)
+                            if value != undefined do format "MATERIAL_BITMAP_CORRECTION\t%\t%\t%\t%\t%\n" id bitmapTag (corrections.count - index) (field key) (field value) to:stream
                         )
                     )
                     if isNormal do format "MATERIAL_NORMAL_FLIP_GREEN\t%\t%\n" id map.flipgreen to:stream
@@ -327,6 +337,8 @@ fn extractNode node stream pilotNames writtenMaterials analyzeOnly autoMaterials
     if category == GeometryClass or category == Shape do (
         local renderable = try (if node.renderByLayer then node.layer.renderable else node.renderable) catch (undefined)
         if renderable != undefined do format "RENDERABLE\t%\n" renderable to:stream
+        if node.material != undefined and classOf node.material == VRayLightMtl do
+            format "EMITTER_VISIBILITY\t%\t%\t%\n" node.primaryVisibility node.secondaryVisibility node.backfaceCull to:stream
     )
     if category == camera or category == light do (
         for key in getPropNames base do (
@@ -336,6 +348,10 @@ fn extractNode node stream pilotNames writtenMaterials analyzeOnly autoMaterials
         local target = try (node.target) catch (undefined)
         if target != undefined do format "SHOT_TARGET\t%\n" target.handle to:stream
         if category == light do (
+            if classOf base == VRayLight and (findItem (getPropNames base) #units) == 0 do (
+                local lightUnits = try (base.units) catch (undefined)
+                if lightUnits != undefined do format "SHOT_PROP\tunits\t%\n" (field lightUnits) to:stream
+            )
             local rgb = try (base.color) catch (undefined)
             if rgb != undefined do format "SHOT_COLOR\t%\t%\t%\n" rgb.r rgb.g rgb.b to:stream
             local included = try (node.includeList) catch (undefined)
@@ -417,6 +433,13 @@ if matchPattern ((classOf renderers.current) as string) pattern:"V_Ray*" and isP
     format "VRAY_GI\t%\n" renderers.current.gi_on to:stream
 local shotCamera = try (viewport.getCamera()) catch (undefined)
 if shotCamera != undefined do format "SHOT_CAMERA\t%\n" shotCamera.handle to:stream
+local exposureControl = try (SceneExposureControl.exposureControl) catch (undefined)
+if exposureControl != undefined and (classOf exposureControl as string) == "Physical_Camera_Exposure_Control" do (
+    for key in #(#active, #use_physical_camera_controls, #use_global_ev, #ev_compensation, #physical_scale_mode, #physical_scale) do (
+        local value = try (getProperty exposureControl key) catch (undefined)
+        if value != undefined do format "EXPOSURE_PROP\t%\t%\n" (field key) (field value) to:stream
+    )
+)
 try (
     if viewport.getType() == #view_persp do (
         local viewTM = viewport.getTM()
@@ -449,7 +472,7 @@ local animationPattern = maxOps.mxsCmdLineArgs[#animationPattern]
 for node in nodes do (
     try (
         extractNode node stream pilotNames writtenMaterials analyzeOnly autoMaterials
-        if not analyzeOnly and animationPattern != undefined and matchPattern node.name pattern:animationPattern do
+        if not analyzeOnly and (animationPattern == undefined or matchPattern node.name pattern:animationPattern) do
             writeEulerAnimation node stream
     ) catch (note stream "failure" ("Node " + (node.handle as string) + ": " + (getCurrentException())))
     format "ENDNODE\n" to:stream

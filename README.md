@@ -2,6 +2,8 @@
 
 ## Windows desktop launcher
 
+To move the converter to another Windows machine, extract the full ZIP to a folder and run `MaxToBlender.vbs` from that folder. The target machine needs working 3ds Max Batch and Blender installations. Install the Max plugins required by your scenes, such as V-Ray, and make their external textures and HDRIs available. Use **Advanced settings** if your executable paths differ from the defaults.
+
 Double-click `MaxToBlender.vbs` to open the app without a console window. Use `MaxToBlender.cmd` to see PowerShell output when troubleshooting startup. Browse or drop MAX files and folders into the queue. A folder adds its immediate MAX files. By default, outputs are saved beside their source as `Model.csv` and `Model.blend`. Existing outputs are skipped.
 
 - **Analyze** saves one CSV per source with status, object and directly assigned material counts, cameras, lights, missing dependencies, renderer, and report paths.
@@ -31,17 +33,27 @@ Multi/Sub-Object materials map Max face IDs to Blender material slots, including
 
 The supported stacked Max Tiles preset converts to an editable Brick Texture using the source UV channel, tile counts, and colors. Grout width is approximate. Unmapped solid VRayMtl glass converts to Principled Transmission with the source refraction tint and IOR. V-Ray fog and separate reflection and refraction glossiness remain source metadata.
 
-Unmapped V-Ray Coat converts to editable Principled Coat Weight, Roughness, IOR, and Tint. A basic Max Color Correction wrapper around a diffuse or bump bitmap maps to Blender Brightness/Contrast with the original UVs. Hue shifts, channel remapping, and advanced lightness modes are outside this mapping.
+Unmapped V-Ray Coat converts to editable Principled Coat Weight, Roughness, IOR, and Tint. Basic Max Color Correction wrappers around a diffuse or bump bitmap map to editable Blender Brightness/Contrast nodes in source order, with the original UVs. The importer supports up to eight wrappers. Hue shifts, channel remapping, and advanced lightness modes are outside this mapping. Pass `-mxsString "nestedCorrection:true"` to the bitmap fixture to exercise one and two wrappers with V-Ray GI enabled.
 
-Supported opaque VRayMtl shaders expose Diffuse Color, Reflection Color, Metalness, Roughness, and Reflection IOR in an editable shader group. Reflection distance and falloff remain source metadata. A VRayLightMtl with a supported VRayDirt Light Color map becomes an Ambient Occlusion and Emission shader. Its radius is converted to Blender units, while the V-Ray falloff and distribution remain source metadata.
+Supported opaque VRayMtl shaders expose Diffuse Color, Reflection Color, Metalness, Roughness, and Reflection IOR in an editable shader group. Unmapped metallic surfaces use Diffuse for Principled Base Color and retain the source Metalness. An unmapped opaque `Floor` material with enabled reflection distance and supported falloff uses an 80% Cycles Raycast fade and 0.14 roughness. Other materials retain distance and falloff as source metadata. A VRayLightMtl with a supported VRayDirt Light Color map becomes an Ambient Occlusion and Emission shader. Its radius is converted to Blender units, while the V-Ray falloff and distribution remain source metadata.
 
-The converter automatically applies the verified ACC fan motion and shader mappings, generator and ACC diffuse colors, and wall-cap repair to `MauiHPC__MSTR_05.max`. General launcher conversions capture a static scene. The AHU orientation-constraint fixture uses its separate sample and import scripts.
+A VRayLightMtl with a direct HDR or EXR Light Color bitmap and supported explicit UVs converts to mesh emission in Cycles. The converter packs the linear image and keeps the source mapping, emission multiplier, sidedness, and primary and secondary ray visibility.
+
+The converter looks for supported XYZ Euler rotation tracks in every scene. The AHU orientation-constraint fixture uses its separate sample and import scripts.
 
 For the Maui ACC review, use `-AutoMaterials -AnimationPattern 'AirCooledChiller_FanBlades_*' -DiffuseMetalBase 'Metal1_VR,Metal2_VR,Metal3_VR'`. The animation option preserves source keys on supported linear and flat XYZ rotation tracks with constant extrapolation. The material option uses the listed V-Ray materials' diffuse color for Principled Base Color and preserves source Metallic.
 
 To reproduce the approved Maui color comparison, also pass `-LinearVRayDiffuse 'GenOrange,Floor,ACC_Tan,Material #30'`. The option reads the selected unmapped V-Ray diffuse swatches as linear RGB. Textures and reflection colors use their existing color handling.
 
-The automatic Maui settings retain the blue floor mapping by excluding `Floor` from the linear diffuse selection. The optional `-RepairWallCaps 'Walls__Poly4'` removes coplanar top-face overlaps on the named mesh and preserves the imported original mesh in the Blender file. When the source V-Ray scene disables GI, the converter sets Cycles Diffuse Bounces to zero. GI-enabled scenes retain the Blender startup setting.
+Wall meshes identified by the object or layer name are checked for overlapping horizontal top faces. A successful repair preserves the original imported mesh in the Blender file. Use `-RepairWallCaps` to specify the mesh names explicitly.
+
+V-Ray plane lights in Radiant power or Default (image) mode convert to normalized Cycles area lights. Radiant power uses `1.44 × source watts`. Default (image) uses `3.16 × source multiplier × light area in m²`. Other unit modes and older packages without unit information use the reported preview mapping.
+
+V-Ray plane lights map Affect Reflections to Cycles Glossy ray visibility. Turning Glossy off also suppresses the light's separate V-Ray specular contribution. The source settings are retained in light metadata.
+
+When the source V-Ray scene disables GI, the converter sets Cycles Diffuse Bounces to zero and assigns a black World with zero strength. GI-enabled scenes retain the Blender startup World and bounce settings.
+
+For the calibrated V-Ray 7 Physical Camera Target EV setup, Blender exposure is `9.04 − Target EV`. The converter applies it for the captured shot or when all imported cameras agree. Supported cameras also store their calculated stops for manual shot changes.
 
 ## Milestone 1 converter
 
@@ -53,7 +65,7 @@ Run the converter in PowerShell with the source scene and a new output directory
 
 The script runs the installed 3ds Max Batch and Blender using the current Blender startup configuration, including the user's startup scene, workspace and enabled extensions. Set `-MaxBatch` and `-Blender` to use different executable paths. Add `-FactoryStartup` for a clean Blender startup when reproducibility is more important than the user's configuration. If local PowerShell policy blocks scripts, use the process-scoped invocation `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Convert-MaxScene.ps1` with the same arguments.
 
-The output directory contains the versioned `scene.tsv` package, the editable `scene.blend`, the `conversion-report.json` and Max logs. Inspect the report before using the output. The source opens from a temporary native copy, so relative dependencies can resolve differently. The converter captures one frame, preserves available geometry and source metadata, and records unsupported features and fallbacks in the report.
+The output directory contains the versioned `scene.tsv` package, the editable `scene.blend`, the `conversion-report.json` and Max logs. Inspect the report before using the output. The source opens from a temporary native copy, so relative dependencies can resolve differently. The converter captures evaluated geometry at the saved frame, imports supported XYZ Euler rotation tracks, preserves available source metadata, and records unsupported features and fallbacks in the report.
 
 Use `-AutoMaterials` to enable the same automatic mapping from PowerShell. Use `-MaterialPilot AluminumWorn` to select the AHU fixture's editable Principled shader and retain the source V-Ray parameters, or pass a comma-separated list to select several directly assigned materials. The mapping covers opaque VRayMtl or Standard materials and can pack one full-strength sRGB diffuse Bitmaptexture per material that uses an explicit map channel with default UV transforms. Other materials use placeholders. Use `-MaterialBitmap <local-image-path>` with either mode if a bitmap moved to another folder with the same filename. To reproduce the bitmap test, use `src/create_bitmap_material_fixture.ms` with a PNG path and convert the resulting Max file with `-AutoMaterials`.
 

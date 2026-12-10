@@ -4,6 +4,7 @@ __pycache__/
 *.blend[0-9]*
 *.max
 /local-review-archive/
+/dist/
 /*-review/
 /*-comparison/
 /MaxToBlender-reports/

@@ -2,6 +2,7 @@
 -- Run in an empty Max Batch scene with -mxsString "fixture:<new .max path>" and "texture:<sRGB PNG path>".
 local destination = maxOps.mxsCmdLineArgs[#fixture]
 local texturePath = maxOps.mxsCmdLineArgs[#texture]
+local nestedCorrection = maxOps.mxsCmdLineArgs[#nestedCorrection] == "true"
 if objects.count != 0 or doesFileExist destination do throw "Use an empty scene and a new fixture path"
 if not (doesFileExist texturePath) do throw "Bitmap fixture image missing"
 
@@ -41,6 +42,18 @@ if maxOps.mxsCmdLineArgs[#normalTexture] != undefined do (
     mater.texmap_bump_multiplier = 75
 )
 panel.material = mater
+if nestedCorrection do (
+    mater.texmap_diffuse = Color_Correction name:"Brightness Layer" map:bitmapMap brightness:10.0
+    local secondPanel = copy panel
+    secondPanel.name = "Nested_Receiver"
+    secondPanel.pos.x += 3 * meter
+    secondPanel.material = copy mater
+    secondPanel.material.name = "NestedBitmapPilot"
+    secondPanel.material.texmap_diffuse = Color_Correction name:"Contrast Layer" \
+        map:(Color_Correction map:bitmapMap brightness:10.0) contrast:20.0
+    renderers.current = VRay()
+    renderers.current.gi_on = true
+)
 if maxOps.mxsCmdLineArgs[#glossTexture] != undefined do (
     mater.texmap_reflectionGlossiness = Bitmaptexture name:"Reflection Reference" filename:maxOps.mxsCmdLineArgs[#glossTexture]
     mater.texmap_reflectionGlossiness_on = true
@@ -65,7 +78,8 @@ renderHeight = 512
 if not (saveMaxFile destination quiet:true) do throw "Could not save bitmap fixture"
 if not (loadMaxFile destination quiet:true) do throw "Could not reopen bitmap fixture"
 panel = getNodeByName "Bitmap_Receiver"
-if classOf panel.material.texmap_diffuse != Bitmaptexture or not (polyop.getMapSupport panel 1) do
+local expectedMap = if nestedCorrection then Color_Correction else Bitmaptexture
+if classOf panel.material.texmap_diffuse != expectedMap or not (polyop.getMapSupport panel 1) do
     throw "Bitmap or UV channel did not survive save"
 format "BITMAP_FIXTURE_COMPLETE\n"
 )
