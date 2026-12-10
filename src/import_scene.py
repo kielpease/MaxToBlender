@@ -9,8 +9,12 @@ from pathlib import Path
 from urllib.parse import unquote
 
 import bpy
+import bmesh
 from bpy_extras.object_utils import world_to_camera_view
 from mathutils import Matrix, Vector
+from mathutils.bvhtree import BVHTree
+from mathutils.geometry import delaunay_2d_cdt
+from mathutils.kdtree import KDTree
 
 
 POSITION_TOLERANCE_M = 0.0001
@@ -22,7 +26,7 @@ def vector(fields):
 
 
 def parse_package(path):
-    package = {"nodes": {}, "layers": {}, "assets": [], "notes": [], "viewport": None}
+    package = {"nodes": {}, "layers": {}, "assets": [], "notes": [], "viewport": None, "materials": {}}
     node = None
     with path.open(encoding="utf-8-sig") as stream:
         if stream.readline().rstrip("\r\n") != "MAXTOBLENDER\t1":
@@ -36,6 +40,8 @@ def parse_package(path):
                 package["scene"] = fields
             elif tag == "RENDERER":
                 package["renderer"] = fields[0]
+            elif tag == "VRAY_GI":
+                package["vray_gi_enabled"] = fields[0] == "true"
             elif tag == "VIEWPORT":
                 package["viewport"] = {"type": fields[0], "matrix": vector(fields[1:])}
             elif tag == "SHOT_CAMERA":
@@ -55,7 +61,7 @@ def parse_package(path):
                     "frozen": frozen == "true", "group_head": head == "true",
                     "group_member": member == "true", "source_id": handle, "vertices": [],
                     "edges": [], "faces": [], "face_ids": [], "smoothing": [], "maps": {},
-                    "splines": [], "profile": {}, "modifiers": [], "submaterials": {},
+                    "splines": [], "profile": {}, "modifiers": [], "submaterials": {}, "submaterial_definitions": {},
                     "instance_candidates": [],
                     "triangles": {"vertices": [], "faces": [], "face_ids": [], "smoothing": [], "maps": {}},
                 }
@@ -65,6 +71,8 @@ def parse_package(path):
                                          "source_id": node["source_id"] if node else None})
             elif tag == "MATRIX":
                 node["matrix"] = vector(fields)
+            elif tag == "RENDERABLE":
+                node["renderable"] = fields[0] == "true"
             elif tag == "VERT":
                 node["vertices"].append(vector(fields))
             elif tag == "EDGE":
@@ -97,8 +105,72 @@ def parse_package(path):
                 node["light_links"] = (scope, state, targets)
             elif tag == "MATERIAL":
                 node["material"] = fields
+            elif tag == "ANIM_EULER_STATIC":
+                axis, degrees = fields
+                node.setdefault("euler_tracks", {})[int(axis)] = [(None, float(degrees))]
+            elif tag == "ANIM_EULER_KEY":
+                axis, frame, degrees = fields
+                node.setdefault("euler_tracks", {}).setdefault(int(axis), []).append((float(frame), float(degrees)))
+            elif tag == "ANIM_EULER_SAMPLE":
+                node.setdefault("animation_samples", {})[float(fields[0])] = vector(fields[1:])
+            elif tag == "AUDIT_MATERIAL":
+                continue
+            elif tag == "MATERIAL_REF":
+                node["material_ref"] = fields[0]
+                node["material_definition"] = package["materials"].setdefault(fields[0], {"params": {}, "maps": []})
+            elif tag == "SUBMAT_REF":
+                sub_id, handle = fields
+                node["submaterial_definitions"][int(sub_id)] = package["materials"].setdefault(
+                    handle, {"params": {}, "maps": []}
+                )
+            elif tag == "MATERIAL_PARAM":
+                handle, key, value = fields
+                package["materials"][handle]["params"][key.lstrip("#").lower()] = value
+            elif tag == "MATERIAL_MAP":
+                handle, slot, name, class_name = fields
+                package["materials"][handle]["maps"].append({"slot": int(slot), "name": name, "class": class_name})
+            elif tag in {"MATERIAL_BITMAP", "MATERIAL_BUMP_BITMAP", "MATERIAL_NORMAL_BITMAP", "MATERIAL_GLOSS_BITMAP"}:
+                handle, slot, path, resolved, channel, default_uv, enabled, amount = fields
+                role = {"MATERIAL_BITMAP": "bitmap", "MATERIAL_BUMP_BITMAP": "bump_bitmap",
+                        "MATERIAL_NORMAL_BITMAP": "normal_bitmap", "MATERIAL_GLOSS_BITMAP": "gloss_bitmap"}[tag]
+                package["materials"][handle][role] = {
+                    "slot": int(slot), "path": path, "resolved": resolved, "channel": int(channel),
+                    "default_uv": default_uv == "true", "enabled": enabled == "true", "amount": float(amount),
+                }
+            elif tag == "MATERIAL_NORMAL_FLIP_GREEN":
+                handle, flip = fields
+                package["materials"][handle]["normal_bitmap"]["flip_green"] = flip == "true"
+            elif tag == "MATERIAL_BITMAP_CORRECTION":
+                handle, bitmap_tag, key, value = fields
+                role = "bump_bitmap" if bitmap_tag == "MATERIAL_BUMP_BITMAP" else "bitmap"
+                package["materials"][handle][role].setdefault("correction", {})[key.lstrip("#").lower()] = value
+            elif tag in {"MATERIAL_BITMAP_UV", "MATERIAL_BUMP_BITMAP_UV", "MATERIAL_GLOSS_BITMAP_UV"}:
+                handle, *components = fields
+                role = {"MATERIAL_BITMAP_UV": "bitmap", "MATERIAL_BUMP_BITMAP_UV": "bump_bitmap",
+                        "MATERIAL_GLOSS_BITMAP_UV": "gloss_bitmap"}[tag]
+                package["materials"][handle][role]["uv_transform"] = tuple(
+                    tuple(map(float, components[i:i + 3])) for i in range(0, 12, 3)
+                )
+            elif tag == "MATERIAL_DIRT":
+                handle, slot, key, value = fields
+                package["materials"][handle].setdefault("dirt", {}).setdefault(int(slot), {})[
+                    key.lstrip("#").lower()
+                ] = value
+            elif tag == "MATERIAL_TILES":
+                handle, slot, channel, planar, enabled, amount, has_maps, *matrix = fields
+                package["materials"][handle]["tiles"] = {
+                    "slot": int(slot), "channel": int(channel), "planar": planar == "true",
+                    "enabled": enabled == "true", "amount": float(amount), "has_maps": has_maps == "true",
+                    "uv_transform": tuple(tuple(map(float, matrix[i:i + 3])) for i in range(0, 12, 3)),
+                    "params": {},
+                }
+            elif tag == "MATERIAL_TILE_PARAM":
+                handle, key, value = fields
+                package["materials"][handle]["tiles"]["params"][key.lstrip("#").lower()] = value
             elif tag == "SUBMAT":
-                node["submaterials"][int(fields[0])] = fields[1]
+                sub_id, name, *details = fields
+                material_class, handle = details or (node["material"][1], None)
+                node["submaterials"][int(sub_id)] = (name, material_class, handle)
             elif tag == "MODIFIER":
                 node["modifiers"].append(fields[0])
             elif tag == "INSTANCE_CANDIDATE":
@@ -226,7 +298,501 @@ def replace_bridged_faces(node, unit, report):
              "Original polygon loops remain in the package.", node["source_id"])
 
 
-def mesh_from_node(node, unit, materials, report):
+def linear_rgb(values):
+    srgb = [min(1, max(0, float(value) / 255)) for value in values]
+    return tuple(value / 12.92 if value <= 0.04045 else ((value + 0.055) / 1.055) ** 2.4 for value in srgb)
+
+
+def material_rgb(value, source_is_linear=False):
+    kind, *components = value.strip("()").split()
+    if kind != "color" or len(components) != 3:
+        raise ValueError(f"Expected a Max RGB color, got {value!r}")
+    return tuple(float(component) / 255 for component in components) if source_is_linear else linear_rgb(components)
+
+
+def vray_surface_group(with_bump=False, with_transmission=False, with_coat=False, diffuse_metal_base=False):
+    name = "VRayMtl Glass" if with_transmission else "VRayMtl Opaque Surface"
+    group = bpy.data.node_groups.new(name, "ShaderNodeTree")
+    for name, socket_type in (
+        ("Diffuse Color", "NodeSocketColor"), ("Reflection Color", "NodeSocketColor"),
+        ("Metalness", "NodeSocketFloat"), ("Roughness", "NodeSocketFloat"),
+        ("Reflection IOR", "NodeSocketFloat"),
+    ):
+        socket = group.interface.new_socket(name=name, in_out="INPUT", socket_type=socket_type)
+        if name in {"Metalness", "Roughness"}:
+            socket.min_value, socket.max_value = 0, 1
+    if with_bump:
+        group.interface.new_socket(name="Normal", in_out="INPUT", socket_type="NodeSocketVector")
+    if with_transmission:
+        group.interface.new_socket(name="Transmission", in_out="INPUT", socket_type="NodeSocketFloat")
+    coat_sockets = (("Coat Weight", "NodeSocketFloat"), ("Coat Roughness", "NodeSocketFloat"),
+                    ("Coat IOR", "NodeSocketFloat"), ("Coat Tint", "NodeSocketColor"))
+    if with_coat:
+        for socket_name, socket_type in coat_sockets:
+            group.interface.new_socket(name=socket_name, in_out="INPUT", socket_type=socket_type)
+    group.interface.new_socket(name="Surface", in_out="OUTPUT", socket_type="NodeSocketShader")
+    nodes, links = group.nodes, group.links
+    inputs = nodes.new("NodeGroupInput")
+    inputs.location = (-720, 100)
+    output = nodes.new("NodeGroupOutput")
+    output.location = (530, 130)
+    shader = nodes.new("ShaderNodeBsdfPrincipled")
+    shader.location = (210, 130)
+    if diffuse_metal_base:
+        links.new(inputs.outputs["Diffuse Color"], shader.inputs["Base Color"])
+    else:
+        base = nodes.new("ShaderNodeMixRGB")
+        base.label = "Diffuse to metallic reflection"
+        base.location = (-250, 200)
+        for name, socket in zip(("Metalness", "Diffuse Color", "Reflection Color"), base.inputs, strict=True):
+            links.new(inputs.outputs[name], socket)
+        links.new(base.outputs[0], shader.inputs["Base Color"])
+    for source, target in (("Metalness", "Metallic"), ("Roughness", "Roughness"), ("Reflection IOR", "IOR")):
+        links.new(inputs.outputs[source], shader.inputs[target])
+    if with_bump:
+        links.new(inputs.outputs["Normal"], shader.inputs["Normal"])
+    if with_transmission:
+        links.new(inputs.outputs["Transmission"], shader.inputs["Transmission Weight"])
+    if with_coat:
+        for socket_name, _ in coat_sockets:
+            links.new(inputs.outputs[socket_name], shader.inputs[socket_name])
+    channels = nodes.new("ShaderNodeSeparateColor")
+    channels.location = (-510, -105)
+    links.new(inputs.outputs["Reflection Color"], channels.inputs[0])
+    max_rg = nodes.new("ShaderNodeMath")
+    max_rg.operation = "MAXIMUM"
+    max_rg.location = (-310, -100)
+    links.new(channels.outputs[0], max_rg.inputs[0])
+    links.new(channels.outputs[1], max_rg.inputs[1])
+    peak = nodes.new("ShaderNodeMath")
+    peak.operation = "MAXIMUM"
+    peak.location = (-120, -100)
+    links.new(max_rg.outputs[0], peak.inputs[0])
+    links.new(channels.outputs[2], peak.inputs[1])
+    level = nodes.new("ShaderNodeMath")
+    level.operation = "MULTIPLY"
+    level.label = "Dielectric specular level"
+    level.location = (45, -95)
+    level.inputs[1].default_value = 0.5
+    links.new(peak.outputs[0], level.inputs[0])
+    links.new(level.outputs[0], shader.inputs["Specular IOR Level"])
+    tint = nodes.new("ShaderNodeMixRGB")
+    tint.blend_type = "DIVIDE"
+    tint.label = "Reflection hue"
+    tint.location = (45, -275)
+    tint.inputs[0].default_value = 1
+    links.new(inputs.outputs["Reflection Color"], tint.inputs[1])
+    links.new(peak.outputs[0], tint.inputs[2])
+    links.new(tint.outputs[0], shader.inputs["Specular Tint"])
+    links.new(shader.outputs[0], output.inputs[0])
+    return group
+
+
+def build_dirt_emission(material, node, report, unit):
+    source = node["material_definition"]
+    params = source["params"]
+    maps = source["maps"]
+    dirt = source.get("dirt", {}).get(maps[0]["slot"]) if len(maps) == 1 else None
+    if (not dirt or maps[0]["name"].lower() != "light color" or params.get("texmap_on") != "true"
+            or dirt.get("mode") != "0" or dirt.get("screen_space_radius") == "true"
+            or any(name.startswith("texmap_") and not name.endswith(("_on", "_multiplier")) for name in dirt)):
+        add_note(report, "unsupported", "VRayLightMtl requires a single enabled VRayDirt Light Color map "
+                 "with a world-space AO radius and constant colors for this mapping.", node["source_id"])
+        return
+    material.use_nodes = True
+    tree = material.node_tree
+    tree.nodes.clear()
+    ao = tree.nodes.new("ShaderNodeAmbientOcclusion")
+    ao.location = (-550, 50)
+    ao.inputs["Distance"].default_value = float(dirt["radius"]) * unit
+    ao.only_local = dirt.get("consider_same_object_only") == "true"
+    colors = tree.nodes.new("ShaderNodeMixRGB")
+    colors.label = "VRayDirt colors"
+    colors.location = (-300, 50)
+    colors.inputs[1].default_value = (*material_rgb(dirt["occluded_color"]), 1)
+    colors.inputs[2].default_value = (*material_rgb(dirt["unoccluded_color"]), 1)
+    emission = tree.nodes.new("ShaderNodeEmission")
+    emission.inputs["Strength"].default_value = float(params["multiplier"])
+    output = tree.nodes.new("ShaderNodeOutputMaterial")
+    output.location = (230, 50)
+    tree.links.new(ao.outputs["AO"], colors.inputs[0])
+    tree.links.new(colors.outputs[0], emission.inputs["Color"])
+    tree.links.new(emission.outputs[0], output.inputs["Surface"])
+    material["max_material_mapping"] = "vraydirt_ao_emission"
+    add_note(report, "approximation", "VRayDirt Light Color uses Ambient Occlusion and Emission. "
+             "V-Ray falloff, distribution, and ray contribution controls remain source metadata.", node["source_id"])
+
+
+def bitmap_uv_output(tree, coords, transform, y=150):
+    if transform is None:
+        return coords.outputs["UV"]
+    axes = tree.nodes.new("ShaderNodeCombineXYZ")
+    axes.label = "Max UV axes"
+    axes.location = (-560, y + 10)
+    for index, name in enumerate(("U", "V")):
+        dot = tree.nodes.new("ShaderNodeVectorMath")
+        dot.operation = "DOT_PRODUCT"
+        dot.label = f"Max {name} basis"
+        dot.location = (-770, y + 120 - index * 185)
+        dot.inputs[1].default_value = tuple(row[index] for row in transform[:3])
+        tree.links.new(coords.outputs["UV"], dot.inputs[0])
+        tree.links.new(dot.outputs["Value"], axes.inputs[index])
+    offset = tree.nodes.new("ShaderNodeVectorMath")
+    offset.operation = "ADD"
+    offset.label = "Max UV offset"
+    offset.location = (-380, y + 10)
+    offset.inputs[1].default_value = transform[3]
+    tree.links.new(axes.outputs[0], offset.inputs[0])
+    return offset.outputs["Vector"]
+
+
+def has_bitmap_uv_link(socket, uv_name):
+    if not socket.is_linked:
+        return False
+    source = socket.links[0].from_node
+    if source.type == "UVMAP":
+        return source.uv_map == uv_name
+    if source.type != "VECT_MATH" or source.operation != "ADD" or not source.inputs[0].is_linked:
+        return False
+    axes = source.inputs[0].links[0].from_node
+    if axes.type != "COMBXYZ":
+        return False
+    for axis in ("X", "Y"):
+        if not axes.inputs[axis].is_linked:
+            return False
+        dot = axes.inputs[axis].links[0].from_node
+        if dot.type != "VECT_MATH" or dot.operation != "DOT_PRODUCT" or not dot.inputs[0].is_linked:
+            return False
+        coords = dot.inputs[0].links[0].from_node
+        if coords.type != "UVMAP" or coords.uv_map != uv_name:
+            return False
+    return True
+
+
+def bitmap_texture(tree, bitmap, image_path, colorspace, y):
+    image = next((image for image in bpy.data.images if image.source == "FILE"
+                  and image.colorspace_settings.name == colorspace
+                  and Path(bpy.path.abspath(image.filepath)) == image_path), None)
+    if image is None:
+        image = bpy.data.images.load(str(image_path), check_existing=False)
+    image.colorspace_settings.name = colorspace
+    if not image.packed_file:
+        image.pack()
+    coords = tree.nodes.new("ShaderNodeUVMap")
+    coords.uv_map = f"Max UV {bitmap['channel']}"
+    transform = bitmap.get("uv_transform")
+    coords.location = (-980 if transform else -650, y)
+    texture = tree.nodes.new("ShaderNodeTexImage")
+    texture.image = image
+    texture.location = (-180 if transform else -400, y)
+    tree.links.new(bitmap_uv_output(tree, coords, transform, y), texture.inputs["Vector"])
+    return texture, coords.uv_map
+
+
+def supports_bitmap_coordinates(bitmap):
+    correction = bitmap.get("correction")
+    return (bitmap["default_uv"] or "uv_transform" in bitmap) and (not correction or all(
+        float(correction[key]) == value for key, value in (
+            ("rewiremode", 0), ("rewirer", 0), ("rewireg", 1), ("rewireb", 2), ("rewirea", 3),
+            ("hueshift", 0), ("saturation", 0), ("tintstrength", 0), ("lightnessmode", 0)
+        )
+    ))
+
+
+def bitmap_color_output(tree, texture, bitmap):
+    color = texture.outputs["Color"]
+    if correction := bitmap.get("correction"):
+        adjust = tree.nodes.new("ShaderNodeBrightContrast")
+        adjust.label = "Max Color Correction"
+        adjust.location = texture.location + Vector((215, 0))
+        adjust.inputs["Bright"].default_value = float(correction["brightness"]) / 100
+        adjust.inputs["Contrast"].default_value = float(correction["contrast"]) / 100
+        tree.links.new(color, adjust.inputs["Color"])
+        color = adjust.outputs["Color"]
+    return color
+
+
+def packed_bitmap_feeds(socket, uv_name, colorspace):
+    if not socket.is_linked:
+        return False
+    node = socket.links[0].from_node
+    if node.type == "BRIGHTCONTRAST" and node.inputs["Color"].is_linked:
+        node = node.inputs["Color"].links[0].from_node
+    return (node.type == "TEX_IMAGE" and node.image is not None and node.image.packed_file is not None
+            and node.image.colorspace_settings.name == colorspace
+            and has_bitmap_uv_link(node.inputs["Vector"], uv_name))
+
+
+def normal_bitmap_output(tree, texture, uv_name, source):
+    normal = tree.nodes.new("ShaderNodeNormalMap")
+    normal.label = "Max tangent normal"
+    normal.location = (240, -345)
+    normal.uv_map = uv_name
+    normal.inputs["Strength"].default_value = source["amount"] / 100
+    color = texture.outputs["Color"]
+    if source["flip_green"]:
+        separate = tree.nodes.new("ShaderNodeSeparateColor")
+        separate.location = (-185, -310)
+        invert = tree.nodes.new("ShaderNodeMath")
+        invert.operation = "SUBTRACT"
+        invert.label = "Flip green"
+        invert.location = (-15, -490)
+        invert.inputs[0].default_value = 1
+        combine = tree.nodes.new("ShaderNodeCombineColor")
+        combine.location = (75, -310)
+        tree.links.new(color, separate.inputs[0])
+        tree.links.new(separate.outputs["Green"], invert.inputs[1])
+        tree.links.new(invert.outputs[0], combine.inputs["Green"])
+        for channel in ("Red", "Blue"):
+            tree.links.new(separate.outputs[channel], combine.inputs[channel])
+        color = combine.outputs[0]
+    tree.links.new(color, normal.inputs["Color"])
+    return normal.outputs["Normal"]
+
+
+def build_tiles(tree, tiles):
+    params = tiles["params"]
+    uv = tree.nodes.new("ShaderNodeUVMap")
+    uv.uv_map = f"Max UV {tiles['channel']}"
+    uv.location = (-980, 155)
+    coords = bitmap_uv_output(tree, uv, tiles["uv_transform"])
+    counts = tree.nodes.new("ShaderNodeVectorMath")
+    counts.operation = "MULTIPLY"
+    counts.label = "Max horizontal and vertical tile counts"
+    counts.location = (-170, 190)
+    counts.inputs[1].default_value = (float(params["horizontal_count"]), float(params["vertical_count"]), 1)
+    tree.links.new(coords, counts.inputs[0])
+    brick = tree.nodes.new("ShaderNodeTexBrick")
+    brick.label = "Max Tiles approximation"
+    brick.location = (30, 215)
+    brick.offset = 0
+    brick.inputs["Scale"].default_value = 1
+    brick.inputs["Brick Width"].default_value = 1
+    brick.inputs["Row Height"].default_value = 1
+    brick.inputs["Mortar Size"].default_value = float(params["horizontal_gap"]) * 0.015
+    brick.inputs["Mortar Smooth"].default_value = 0
+    color = (*material_rgb(params["brick_color"]), 1)
+    brick.inputs["Color1"].default_value = color
+    brick.inputs["Color2"].default_value = color
+    brick.inputs["Mortar"].default_value = (*material_rgb(params["mortar_color"]), 1)
+    tree.links.new(counts.outputs[0], brick.inputs["Vector"])
+    return brick.outputs["Color"], uv.uv_map
+
+
+def build_material_pilot(material, node, report, allow_missing_bitmaps, unit, diffuse_metal_base=False,
+                         linear_vray_diffuse=False):
+    source = node["material_definition"]
+    params = source["params"]
+    material["max_material_source_id"] = node["material_ref"]
+    material["max_material_definition"] = json.dumps(source, ensure_ascii=False)
+    if node["material"][1].lower() == "vraylightmtl":
+        build_dirt_emission(material, node, report, unit)
+        return
+    bitmap = source.get("bitmap")
+    normal = source.get("normal_bitmap")
+    bump = normal or source.get("bump_bitmap")
+    gloss = source.get("gloss_bitmap")
+    tiles = source.get("tiles")
+    standard = node["material"][1].lower() == "standardmaterial"
+    supported_map = (
+        bitmap is not None and supports_bitmap_coordinates(bitmap)
+        and bitmap["enabled"] and bitmap["amount"] == 100
+    )
+    supported_slots = {bitmap["slot"]} if supported_map else set()
+    use_tiles = False
+    if tiles:
+        settings = tiles["params"]
+        use_tiles = (tiles["planar"] and tiles["enabled"] and tiles["amount"] == 100 and not tiles["has_maps"]
+                     and settings.get("tile_type") == "5" and settings.get("holes") == "0"
+                     and settings.get("edge_roughness") == "0.0"
+                     and settings.get("horizontal_gap") == settings.get("vertical_gap"))
+        if use_tiles:
+            supported_slots.add(tiles["slot"])
+    gloss_path = None
+    if gloss and (not gloss["enabled"] or gloss["amount"] == 0 or (
+            gloss["amount"] == 100 and (gloss["default_uv"] or "uv_transform" in gloss))):
+        supported_slots.add(gloss["slot"])
+        if gloss["enabled"] and gloss["amount"]:
+            candidate = Path(gloss["resolved"] or gloss["path"])
+            if candidate.is_absolute() and candidate.is_file():
+                gloss_path = candidate
+            else:
+                add_note(report, "missing", f"Reflection bitmap could not be resolved: {gloss['path']}. "
+                         "Using the source scalar reflection roughness.", node["source_id"])
+    bump_path = None
+    if bump and (not bump["enabled"] or supports_bitmap_coordinates(bump)):
+        supported_slots.add(bump["slot"])
+        if bump["enabled"] and bump["amount"]:
+            candidate = Path(bump["resolved"] or bump["path"])
+            if candidate.is_absolute() and candidate.is_file():
+                bump_path = candidate
+            else:
+                kind = "Normal" if normal else "Bump"
+                add_note(report, "missing", f"{kind} bitmap could not be resolved: {bump['path']}", node["source_id"])
+    glass = False
+    coat = 0
+    if standard:
+        supported_surface = float(params["opacity"]) == 100 and float(params["selfillumamount"]) == 0
+    else:
+        refraction = material_rgb(params["refraction"])
+        glass = refraction != (0, 0, 0)
+        coat = float(params["coat_amount"])
+        supported_surface = (material_rgb(params["selfillumination"]) == (0, 0, 0)
+                             and (not glass or (not source["maps"]
+                                               and params.get("refraction_thinwalled") != "true")))
+    if any(slot["slot"] not in supported_slots for slot in source["maps"]) or not supported_surface:
+        add_note(report, "unsupported", "Material pilot supports opaque Standard and VRayMtl, and unmapped solid VRayMtl glass. "
+                 "Unsupported map and surface settings were retained as source metadata. "
+                 "The recorded parameters and connected map slots remain in source metadata.", node["source_id"])
+        return
+    if supported_map:
+        image_path = Path(bitmap["resolved"] or bitmap["path"])
+        if not image_path.is_absolute() or not image_path.is_file():
+            status = "missing" if allow_missing_bitmaps else "failure"
+            message = f"Diffuse bitmap could not be resolved: {bitmap['path']}"
+            if allow_missing_bitmaps:
+                message += ". Using the source diffuse color."
+            add_note(report, status, message, node["source_id"])
+            if not allow_missing_bitmaps:
+                return
+            supported_map = False
+    if standard:
+        metallic = 0
+        roughness = 1 - float(params["glossiness"]) / 100
+        reflect = material_rgb(params["specular"])
+        specular_level = float(params["specularlevel"]) / 200
+        ior = 1.5
+    else:
+        metallic = float(params["reflection_metalness"])
+        glossiness = float(params["reflection_glossiness"])
+        roughness = glossiness if params["brdf_useroughness"] == "true" else 1 - glossiness
+        reflect = material_rgb(params["reflection"])
+        ior = float(params["reflection_ior"] if params["reflection_lockior"] == "false" else params["refraction_ior"])
+    use_linear_diffuse = linear_vray_diffuse and not glass and not supported_map and not use_tiles
+    diffuse = refraction if glass else material_rgb(params["diffuse"], source_is_linear=use_linear_diffuse)
+    if use_linear_diffuse:
+        material["max_diffuse_color_encoding"] = "linear"
+        add_note(report, "approximation", "Selected V-Ray diffuse swatch is treated as linear RGB, verified on Maui. "
+                 "Reflection and texture color handling use their existing mappings.", node["source_id"])
+    base = diffuse if diffuse_metal_base else tuple(
+        d * (1 - metallic) + r * metallic for d, r in zip(diffuse, reflect, strict=True)
+    )
+    material.use_nodes = True
+    tree = material.node_tree
+    shader = next(item for item in tree.nodes if item.type == "BSDF_PRINCIPLED")
+    if standard:
+        color_input = shader.inputs["Base Color"]
+        shader.inputs["Roughness"].default_value = roughness
+        shader.inputs["IOR"].default_value = ior
+        shader.inputs["Specular IOR Level"].default_value = specular_level
+    else:
+        tree.nodes.remove(shader)
+        shader = tree.nodes.new("ShaderNodeGroup")
+        shader.node_tree = vray_surface_group(with_bump=bump_path is not None, with_transmission=glass,
+                                            with_coat=coat > 0, diffuse_metal_base=diffuse_metal_base)
+        shader.width = 230
+        shader.inputs["Reflection Color"].default_value = (*reflect, 1)
+        shader.inputs["Metalness"].default_value = metallic
+        shader.inputs["Roughness"].default_value = roughness
+        shader.inputs["Reflection IOR"].default_value = ior
+        if coat > 0:
+            coat_gloss = float(params["coat_glossiness"])
+            shader.inputs["Coat Weight"].default_value = coat
+            shader.inputs["Coat Roughness"].default_value = coat_gloss if params["brdf_useroughness"] == "true" else 1 - coat_gloss
+            shader.inputs["Coat IOR"].default_value = float(params["coat_ior"])
+            shader.inputs["Coat Tint"].default_value = (*material_rgb(params["coat_color"]), 1)
+            add_note(report, "approximation", "V-Ray Coat weight, roughness, IOR, and tint use the Principled Coat layer. "
+                     "V-Ray coat darkening and anisotropy remain source metadata.", node["source_id"])
+        if glass:
+            shader.inputs["Transmission"].default_value = 1
+            shader.inputs["Reflection IOR"].default_value = float(params["refraction_ior"])
+            add_note(report, "approximation", "Solid glass uses Principled Transmission with the source refraction tint "
+                     "and IOR. V-Ray fog, per-lobe glossiness, and shadow or alpha behavior remain source metadata.",
+                     node["source_id"])
+        output = next(item for item in tree.nodes if item.type == "OUTPUT_MATERIAL")
+        tree.links.new(shader.outputs["Surface"], output.inputs["Surface"])
+        color_input = shader.inputs["Diffuse Color"]
+        add_note(report, "approximation", "V-Ray reflection RGB drives the metallic color and the dielectric specular "
+                 "strength and tint. Fresnel overrides, reflection distance and falloff remain source metadata.",
+                 node["source_id"])
+    color_input.default_value = (*diffuse, 1)
+    if use_tiles:
+        shader.location = (285, 155)
+        next(item for item in tree.nodes if item.type == "OUTPUT_MATERIAL").location = (590, 155)
+        color, uv_name = build_tiles(tree, tiles)
+        tree.links.new(color, color_input)
+        material["max_tiles_uv"] = uv_name
+        add_note(report, "approximation", "Max Tiles uses an editable stacked Brick Texture with source UVs and colors. "
+                 "Grout width is approximate; random color and fade variance remain source metadata.", node["source_id"])
+    if supported_map:
+        texture, uv_name = bitmap_texture(tree, bitmap, image_path, "sRGB", 150)
+        tree.links.new(bitmap_color_output(tree, texture, bitmap), color_input)
+        material["max_diffuse_bitmap_uv"] = uv_name
+        if bitmap["resolved"] and Path(bitmap["path"]) != image_path:
+            add_note(report, "remapped", f"Diffuse bitmap resolved from {bitmap['path']} to {image_path}.",
+                     node["source_id"])
+        add_note(report, "approximation", "Diffuse bitmap is packed as sRGB with Blender's linear texture filtering.",
+                 node["source_id"])
+    if bump_path is not None:
+        texture, uv_name = bitmap_texture(tree, bump, bump_path, "Non-Color", -420)
+    if bump_path is not None and normal:
+        tree.links.new(normal_bitmap_output(tree, texture, uv_name, normal), shader.inputs["Normal"])
+        material["max_normal_bitmap_uv"] = uv_name
+        add_note(report, "approximation", "Max tangent-space Normal Bump uses Blender's tangent basis. "
+                 "The saved green-channel setting and bitmap UV channel are preserved.", node["source_id"])
+    elif bump_path is not None:
+        bump_node = tree.nodes.new("ShaderNodeBump")
+        bump_node.label = "Max grayscale bump"
+        bump_node.location = (50, -310)
+        bump_node.inputs["Strength"].default_value = min(abs(bump["amount"]) / 100, 1)
+        bump_node.inputs["Distance"].default_value = 0.001 * max(abs(bump["amount"]) / 100, 1)
+        bump_node.invert = bump["amount"] < 0
+        tree.links.new(bitmap_color_output(tree, texture, bump), bump_node.inputs["Height"])
+        tree.links.new(bump_node.outputs["Normal"], shader.inputs["Normal"])
+        material["max_bump_bitmap_uv"] = uv_name
+        add_note(report, "approximation", "The direct bump bitmap is packed as Non-Color. "
+                 "Bump distance uses an editable 1 mm reference rather than a calibrated V-Ray depth.",
+                 node["source_id"])
+    if gloss_path is not None:
+        texture, uv_name = bitmap_texture(tree, gloss, gloss_path, "Non-Color", -1050)
+        texture.label = "Max reflection glossiness or roughness"
+        value = texture.outputs["Color"]
+        if params["brdf_useroughness"] != "true":
+            invert = tree.nodes.new("ShaderNodeMath")
+            invert.operation = "SUBTRACT"
+            invert.use_clamp = True
+            invert.label = "Roughness = 1 − glossiness"
+            invert.location = (90, -1020)
+            invert.inputs[0].default_value = 1
+            tree.links.new(value, invert.inputs[1])
+            value = invert.outputs[0]
+        tree.links.new(value, shader.inputs["Roughness"])
+        material["max_reflection_bitmap_uv"] = uv_name
+        add_note(report, "approximation", "The reflection bitmap is packed as Non-Color and drives Roughness. "
+                 "V-Ray and Cycles can render different highlight shapes at the same roughness.", node["source_id"])
+    if (supported_map and bitmap.get("correction")) or (bump_path is not None and bump.get("correction")):
+        add_note(report, "approximation", "Max basic brightness and contrast are mapped to Blender Brightness/Contrast. "
+                 "Renderer color and height response can differ.", node["source_id"])
+    material.diffuse_color = (*base, 1)
+    material["max_material_mapping"] = "principled_opaque_pilot"
+    if standard:
+        color_mapping = "Standard diffuse and specular settings were mapped to Principled inputs."
+    elif diffuse_metal_base:
+        color_mapping = "Selected material uses source diffuse for Base Color and retains source metalness."
+    else:
+        color_mapping = "Base Color blends the source diffuse and reflection colors by metalness."
+    add_note(report, "approximation", f"{material.name} uses Principled BSDF. {color_mapping} "
+             "Converted roughness and RGB values are uncalibrated.", node["source_id"])
+
+
+def material_assignment(node, face_id):
+    name, cls = node["material"]
+    if cls.lower() == "multimaterial":
+        return node["submaterials"].get(face_id, (f"{name} [ID {face_id}]", cls, None))
+    return name, cls, node.get("material_ref")
+
+
+def mesh_from_node(node, unit, materials, report, allow_missing_bitmaps, material_options):
     mesh = bpy.data.meshes.new(node["name"])
     mesh.from_pydata([scaled(v, unit) for v in node["vertices"]], node["edges"], node["faces"])
     if mesh.validate(verbose=False):
@@ -237,14 +803,28 @@ def mesh_from_node(node, unit, materials, report):
 
     slots = {}
     names = node.get("material")
-    for material_id in sorted(set(node["face_ids"])):
+    for material_id in sorted(set(node["face_ids"]) | node["submaterials"].keys()):
         if not names:
             continue
-        name = node["submaterials"].get(material_id, names[0])
-        key = (name, names[1])
+        name, cls, handle = key = material_assignment(node, material_id)
+        if names[1].lower() == "multimaterial":
+            definition = node["submaterial_definitions"].get(material_id)
+            if material_id not in node["submaterials"]:
+                add_note(report, "fallback", f"Multi/Sub-Object material ID {material_id} has no assigned submaterial. "
+                         "An ID-specific placeholder was kept.", node["source_id"])
+        else:
+            definition = node.get("material_definition")
         if key not in materials:
             materials[key] = bpy.data.materials.new(name)
-            materials[key]["max_material_class"] = names[1]
+            materials[key]["max_material_source_name"] = name
+            materials[key]["max_material_class"] = cls
+            if handle:
+                materials[key]["max_material_source_id"] = handle
+            if definition is not None:
+                material_node = {"material": (name, cls), "material_ref": handle, "material_definition": definition,
+                                 "source_id": node["source_id"]}
+                build_material_pilot(materials[key], material_node, report, allow_missing_bitmaps, unit,
+                                     **(material_options.get(name.casefold(), {}) if cls.lower() == "vraymtl" else {}))
         material = materials[key]
         if material.name not in mesh.materials:
             mesh.materials.append(material)
@@ -270,6 +850,13 @@ def mesh_from_node(node, unit, materials, report):
         if len(adjoining) >= 2:
             edge.use_edge_sharp = any(not (group & other)
                                       for i, group in enumerate(adjoining) for other in adjoining[i + 1:])
+
+    # Cycles can shade smooth quads differently even when every corner normal matches the face normal.
+    if (node["class"].lower() in {"box", "editable_poly"} and len(mesh.vertices) == 8 and len(mesh.polygons) == 6
+            and all(poly.loop_total == 4 for poly in mesh.polygons)
+            and all(len(groups) == 2 and not (groups[0] & groups[1]) for groups in by_edge.values())):
+        for poly in mesh.polygons:
+            poly.use_smooth = False
 
     for channel, faces in sorted(node["maps"].items()):
         if not valid_map_faces(node, channel):
@@ -326,8 +913,10 @@ def spline_maker_profile_api():
     except (ImportError, ModuleNotFoundError):
         pass
     extension_root = Path(bpy.utils.user_resource("EXTENSIONS"))
-    candidates = (extension_root / "user_default" / "spline_maker",
-                  Path(bpy.utils.user_resource("SCRIPTS")) / "addons" / "spline_maker")
+    candidates = [Path(repo.directory) / "spline_maker"
+                  for repo in bpy.context.preferences.extensions.repos if repo.enabled and repo.directory]
+    candidates.extend((extension_root / "user_default" / "spline_maker",
+                       Path(bpy.utils.user_resource("SCRIPTS")) / "addons" / "spline_maker"))
     for directory in candidates:
         if not (directory / "__init__.py").is_file():
             continue
@@ -341,7 +930,7 @@ def spline_maker_profile_api():
     return None
 
 
-def apply_spline_maker_profile(obj, node, unit, profile_api, report):
+def apply_spline_maker_profile(obj, node, unit, profile_api, profile_groups, report):
     """Add a live rectangular profile without making the add-on a hard dependency."""
     if profile_api is None:
         add_note(report, "fallback", "Spline add-on unavailable. The editable curve and Max profile settings were retained.", node["source_id"])
@@ -366,6 +955,22 @@ def apply_spline_maker_profile(obj, node, unit, profile_api, report):
         if obj.data.bevel_depth or obj.data.extrude:
             raise ValueError("Curve already has native bevel or extrusion")
         modifier = profile_api.add_profile(obj, bpy.context.scene)
+        group = modifier.node_group
+        if group not in profile_groups:
+            flat_group = group.copy()
+            flat_group.name = "Max Spline Profile"
+            rectangle = next(item.inputs["Rectangle"] for item in flat_group.nodes
+                             if item.type == "MENU_SWITCH" and item.inputs.get("Rectangle"))
+            source = rectangle.links[0].from_socket
+            flat = flat_group.nodes.new("GeometryNodeSetShadeSmooth")
+            flat.label = "Flat rectangular faces"
+            flat.domain = "FACE"
+            flat.inputs["Shade Smooth"].default_value = False
+            flat.location = (1120, 410)
+            flat_group.links.new(source, flat.inputs["Geometry"])
+            flat_group.links.new(flat.outputs["Geometry"], rectangle)
+            profile_groups[group] = flat_group
+        modifier.node_group = profile_groups[group]
         profile_api.profile_input(modifier, "Shape").value = "Rectangle"
         profile_api.profile_input(modifier, "Height").value = height
         profile_api.profile_input(modifier, "Width").value = width
@@ -381,7 +986,7 @@ def apply_spline_maker_profile(obj, node, unit, profile_api, report):
         obj["max_spline_profile_shape"] = "Rectangle"
         obj["max_spline_profile_dimensions_m"] = json.dumps({"height": height, "width": width})
         report["spline_profiles_applied"] = report.get("spline_profiles_applied", 0) + 1
-    except (KeyError, TypeError, ValueError, RuntimeError, AttributeError) as error:
+    except (KeyError, IndexError, StopIteration, TypeError, ValueError, RuntimeError, AttributeError) as error:
         if modifier is not None:
             obj.modifiers.remove(modifier)
         add_note(report, "fallback", f"Spline Profile modifier was not applied: {error}", node["source_id"])
@@ -389,7 +994,8 @@ def apply_spline_maker_profile(obj, node, unit, profile_api, report):
 
 
 def same_mesh_data(first, second, unit):
-    fields = ("edges", "faces", "face_ids", "smoothing", "maps", "material", "submaterials")
+    fields = ("edges", "faces", "face_ids", "smoothing", "maps", "material", "submaterials",
+              "submaterial_definitions", "material_ref")
     return (all(first.get(field) == second.get(field) for field in fields)
             and len(first["vertices"]) == len(second["vertices"])
             and all((scaled(a, unit) - scaled(b, unit)).length <= POSITION_TOLERANCE_M / 10
@@ -451,6 +1057,10 @@ def clear_startup_scene(scene):
         scene.collection.children.unlink(child)
 
 
+def large_area_light(props, unit):
+    return props["type"] == "0" and float(props["sizelength"]) * float(props["sizewidth"]) * unit**2 > 1
+
+
 def shot_data(node, unit, report):
     props = node.get("shot_properties", {})
     handle, name = node["source_id"], node["name"]
@@ -480,16 +1090,19 @@ def shot_data(node, unit, report):
         else:
             light.shadow_soft_size = float(props["size0"]) * unit
         rgb = node.get("shot_color", (255, 255, 255))
-        srgb = [min(1, max(0, value / 255)) for value in rgb]
-        light.color = [value / 12.92 if value <= 0.04045 else ((value + 0.055) / 1.055) ** 2.4
-                       for value in srgb]
-        light.energy = max(0, float(props["multiplier"])) * 100
+        light.color = linear_rgb(rgb)
+        large_area = large_area_light(props, unit)
+        if plane:
+            light.normalize = not large_area
+        watts_per_multiplier = 10 if large_area else 100
+        light.energy = max(0, float(props["multiplier"])) * watts_per_multiplier
         light.use_nodes = True
         emission = next(node for node in light.node_tree.nodes if node.type == "EMISSION")
         emission.inputs["Strength"].default_value = 1.0 if props.get("on") == "true" else 0.0
         light.use_shadow = props.get("castshadows") == "true"
-        add_note(report, "approximation", "Preview energy is 100 W per source multiplier with no photometric calibration. "
-                 "Renderer-specific light contributions and linked settings remain source metadata."
+        normalization = "Area light normalization is disabled. " if large_area else ""
+        add_note(report, "approximation", f"Preview energy is {watts_per_multiplier} W per source multiplier. "
+                 f"{normalization}Renderer-specific light contributions and linked settings remain source metadata."
                  + ("" if plane else " A point light with a shadow radius approximates the V-Ray sphere."), handle)
         return light
     if node["category"].lower() in {"camera", "light"}:
@@ -523,10 +1136,84 @@ def link_light(obj, node, objects, report):
         setattr(obj.light_linking, attribute, collection)
 
 
-def build(package, report):
+def apply_euler_tracks(obj, tracks):
+    obj.rotation_mode = "XYZ"
+    for axis, keys in tracks.items():
+        for frame, degrees in keys:
+            obj.rotation_euler[axis] = math.radians(degrees)
+            if frame is not None and not obj.keyframe_insert(
+                data_path="rotation_euler", index=axis, frame=frame, group="Max Euler XYZ"
+            ):
+                raise RuntimeError(f"Could not key {obj.name}, axis {axis}")
+    animation = obj.animation_data
+    animation.action.name = f"{obj.name} - Max Euler keys"
+    for curve in animation.action.layers[0].strips[0].channelbag(animation.action_slot).fcurves:
+        curve.extrapolation = "CONSTANT"
+        for key in curve.keyframe_points:
+            key.interpolation = "LINEAR"
+        curve.update()
+
+
+def validate_euler_tracks(scene, nodes, objects, report, unit):
+    probes = {}
+    animated = 0
+    keys = 0
+    for handle, node in nodes.items():
+        if "euler_tracks" not in node or handle not in objects:
+            continue
+        obj = objects[handle]
+        animation = obj.animation_data
+        if animation is None or animation.action is None:
+            add_note(report, "failure", "Saved Euler action is missing.", handle)
+            continue
+        curves = animation.action.layers[0].strips[0].channelbag(animation.action_slot).fcurves
+        expected = {axis: track for axis, track in node["euler_tracks"].items() if track[0][0] is not None}
+        if (len(curves) != len(expected) or any(
+            curve.array_index not in expected or curve.data_path != "rotation_euler" or
+            len(curve.keyframe_points) != len(expected[curve.array_index]) or any(
+                abs(point.co.x - frame) > 1e-6 or abs(point.co.y - math.radians(degrees)) > 1e-6
+                or point.interpolation != "LINEAR"
+                for point, (frame, degrees) in zip(curve.keyframe_points, expected[curve.array_index], strict=True)
+            ) for curve in curves
+        )):
+            add_note(report, "failure", "Saved Euler keys differ from the Max keys.", handle)
+        animated += 1
+        keys += sum(len(curve.keyframe_points) for curve in curves)
+        for frame, matrix in node["animation_samples"].items():
+            probes.setdefault(frame, []).append((handle, source_matrix(matrix, unit)))
+    if not animated:
+        return
+    original_frame, original_subframe = scene.frame_current, scene.frame_subframe
+    error_by_handle = {}
+    try:
+        for time, targets in sorted(probes.items()):
+            frame = math.floor(time)
+            scene.frame_set(frame, subframe=time - frame)
+            for handle, source in targets:
+                actual = objects[handle].matrix_world
+                error = max(
+                    ((actual @ point) - (source @ point)).length
+                    for point in (Vector((0, 0, 0)), Vector((1, 0, 0)), Vector((0, 1, 0)), Vector((0, 0, 1)))
+                )
+                error_by_handle[handle] = max(error_by_handle.get(handle, 0), error)
+    finally:
+        scene.frame_set(original_frame, subframe=original_subframe)
+    for handle, error in error_by_handle.items():
+        if error > POSITION_TOLERANCE_M:
+            add_note(report, "failure", f"Animated Max transform probe differs by {error:.9g} m.", handle)
+    report.update(animated_nodes=animated, native_euler_keys=keys,
+                  animation_transform_probes=sum(len(targets) for targets in probes.values()),
+                  max_animation_probe_error_m=max(error_by_handle.values(), default=0))
+
+
+def build(package, report, allow_missing_bitmaps, material_options):
     scene = bpy.context.scene
     clear_startup_scene(scene)
     unit = configure_scene(scene, package["scene"], package["renderer"])
+    if "vray_gi_enabled" in package:
+        report["source_vray_gi_enabled"] = package["vray_gi_enabled"]
+        if not package["vray_gi_enabled"]:
+            scene.cycles.diffuse_bounces = 0
     layers = {name: bpy.data.collections.new(name) for name in package["layers"]}
     for name, (parent, hidden, frozen) in package["layers"].items():
         collection = layers[name]
@@ -537,6 +1224,7 @@ def build(package, report):
 
     matrices, objects, meshes, materials = {}, {}, {}, {}
     profile_api = spline_maker_profile_api()
+    profile_groups = {}
     report["spline_profile_addon_available"] = profile_api is not None
     configure_last_perspective_view(package, scene, report)
     for handle, node in package["nodes"].items():
@@ -551,7 +1239,7 @@ def build(package, report):
                         add_note(report, "failure", "Source instances have different extracted mesh data.", handle)
                     if not node["vertices"] or not node["faces"]:
                         raise ValueError("No mesh geometry was extracted")
-                    data = mesh_from_node(node, unit, materials, report)
+                    data = mesh_from_node(node, unit, materials, report, allow_missing_bitmaps, material_options)
                     candidates.append((node, data))
             elif node["kind"] == "curve":
                 if not node["splines"]:
@@ -584,7 +1272,7 @@ def build(package, report):
                 visible = node["shot_properties"].get("invisible") != "true"
                 obj.visible_camera = visible
                 obj.visible_transmission = visible
-            obj.hide_render = node["hidden"]
+            obj.hide_render = node["hidden"] or not node.get("renderable", True)
             obj.hide_select = node["frozen"]
             if obj.name != node["name"]:
                 add_note(report, "approximation", f"Blender used the object name {obj.name!r}.", handle)
@@ -594,12 +1282,12 @@ def build(package, report):
                 profile["max_profile_source_id"] = handle
                 profile.parent = obj
                 profile.hide_render = True
-                apply_spline_maker_profile(profile, node, unit, profile_api, report)
+                apply_spline_maker_profile(profile, node, unit, profile_api, profile_groups, report)
             elif node["kind"] == "curve" and any(
                 node["profile"].get(key, "false").lower() == "true"
                 for key in ("render_renderable", "render_displayRenderMesh")
             ):
-                apply_spline_maker_profile(obj, node, unit, profile_api, report)
+                apply_spline_maker_profile(obj, node, unit, profile_api, profile_groups, report)
         except (ValueError, KeyError, RuntimeError) as error:
             add_note(report, "failure", str(error), handle)
 
@@ -621,6 +1309,11 @@ def build(package, report):
         else:
             obj.matrix_world = world
     bpy.context.view_layer.update()
+    for handle, obj in objects.items():
+        if tracks := package["nodes"][handle].get("euler_tracks"):
+            apply_euler_tracks(obj, tracks)
+    if any("euler_tracks" in node for node in package["nodes"].values()):
+        scene.frame_set(scene.frame_current, subframe=scene.frame_subframe)
     for handle, obj in objects.items():
         node = package["nodes"][handle]
         if node["category"].lower() == "light":
@@ -659,6 +1352,8 @@ def validate(package, report):
     settings = package["scene"]
     unit = float(settings[0])
     scene = bpy.context.scene
+    if package.get("vray_gi_enabled") is False and scene.cycles.diffuse_bounces != 0:
+        add_note(report, "failure", "V-Ray GI was disabled but Cycles diffuse bounces are enabled.")
     if "shot_camera" in package:
         if scene.camera is None or scene.camera.get("max_source_id") != package["shot_camera"]:
             add_note(report, "failure", "The selected Max shot camera was not retained.")
@@ -703,7 +1398,7 @@ def validate(package, report):
         if collection is None or collection not in obj.users_collection:
             add_note(report, "failure", "Layer membership differs.", handle)
         if obj.hide_viewport or (obj.hide_get(), obj.hide_render, obj.hide_select) != (
-            node["hidden"], node["hidden"], node["frozen"]
+            node["hidden"], node["hidden"] or not node.get("renderable", True), node["frozen"]
         ):
             add_note(report, "failure", "Node visibility or selectability differs.", handle)
         if (obj.get("max_group_head"), obj.get("max_group_member")) != (node["group_head"], node["group_member"]):
@@ -730,13 +1425,16 @@ def validate(package, report):
             visible = props.get("invisible") != "true"
             if (obj.visible_camera, obj.visible_transmission) != (visible, visible):
                 add_note(report, "failure", "The light ray visibility differs from its source setting.", handle)
-            expected_power = max(0, float(props["multiplier"])) * 100
+            large_area = large_area_light(props, unit)
+            expected_power = max(0, float(props["multiplier"])) * (10 if large_area else 100)
             expected_strength = 1.0 if props.get("on") == "true" else 0.0
             emission = next((node for node in obj.data.node_tree.nodes if node.type == "EMISSION"), None)
             if (not math.isclose(obj.data.energy, expected_power, abs_tol=1e-6) or emission is None
                     or emission.inputs["Strength"].default_value != expected_strength):
                 add_note(report, "failure", "Light power or node strength differs from the source mapping.", handle)
             if obj.data.type == "AREA":
+                if obj.data.normalize != (not large_area):
+                    add_note(report, "failure", "Area light normalization differs from the source mapping.", handle)
                 error = max(abs(obj.data.size - float(props["sizelength"]) * unit),
                             abs(obj.data.size_y - float(props["sizewidth"]) * unit))
             else:
@@ -764,6 +1462,58 @@ def validate(package, report):
             add_note(report, "failure", f"Transform basis error {basis_error:.9g}.", handle)
 
         if node["kind"] in {"mesh", "profile"} and obj.type == "MESH":
+            if "material_ref" in node and any(
+                slot.material is None or slot.material.get("max_material_source_id") != node["material_ref"]
+                for slot in obj.material_slots
+            ):
+                add_note(report, "failure", "The material pilot's source identity was not retained on all slots.", handle)
+            for slot in obj.material_slots:
+                material = slot.material
+                if material is None:
+                    continue
+                if "max_tiles_uv" in material:
+                    uv_name = material["max_tiles_uv"]
+                    if obj.data.uv_layers.get(uv_name) is None or not any(
+                        link.from_node.type == "TEX_BRICK" and link.to_socket.name in {"Diffuse Color", "Base Color"}
+                        for link in material.node_tree.links
+                    ):
+                        add_note(report, "failure", "Procedural Tiles or its source UV layer was not retained.", handle)
+                if "max_reflection_bitmap_uv" in material:
+                    uv_name = material["max_reflection_bitmap_uv"]
+                    if obj.data.uv_layers.get(uv_name) is None or not any(
+                        link.to_socket.name == "Roughness" and link.to_node.type == "GROUP"
+                        for link in material.node_tree.links
+                    ):
+                        add_note(report, "failure", "Reflection bitmap roughness input or source UV binding was not retained.", handle)
+                if "max_normal_bitmap_uv" in material:
+                    uv_name = material["max_normal_bitmap_uv"]
+                    if obj.data.uv_layers.get(uv_name) is None or not any(
+                        normal.type == "NORMAL_MAP" and normal.space == "TANGENT" and normal.uv_map == uv_name
+                        and normal.inputs["Color"].is_linked and normal.outputs["Normal"].is_linked
+                        for normal in material.node_tree.nodes
+                    ):
+                        add_note(report, "failure", "Tangent normal map or its source UV binding was not retained.", handle)
+                if "max_bump_bitmap_uv" in material:
+                    uv_name = material["max_bump_bitmap_uv"]
+                    if obj.data.uv_layers.get(uv_name) is None or not any(
+                        link.to_node.type == "BUMP" and link.to_socket.name == "Height"
+                        and packed_bitmap_feeds(link.to_socket, uv_name, "Non-Color")
+                        and any(normal.to_socket.name == "Normal" and normal.to_node.type in {"GROUP", "BSDF_PRINCIPLED"}
+                                for normal in link.to_node.outputs["Normal"].links)
+                        for link in material.node_tree.links
+                    ):
+                        add_note(report, "failure", "Packed bump bitmap or its normal and UV connections were not retained.", handle)
+                if "max_diffuse_bitmap_uv" not in material:
+                    continue
+                uv_name = material["max_diffuse_bitmap_uv"]
+                if obj.data.uv_layers.get(uv_name) is None or not any(
+                    (
+                        (link.to_node.type == "BSDF_PRINCIPLED" and link.to_socket.name == "Base Color")
+                        or (link.to_node.type == "GROUP" and link.to_socket.name == "Diffuse Color")
+                    ) and packed_bitmap_feeds(link.to_socket, uv_name, "sRGB")
+                    for link in material.node_tree.links
+                ):
+                    add_note(report, "failure", "Packed diffuse bitmap or source UV binding was not retained.", handle)
             mesh = obj.data
             groups.setdefault(node["group"], set()).add(mesh.name)
             data_owners.setdefault(mesh.name, set()).add(node["group"])
@@ -781,6 +1531,15 @@ def validate(package, report):
                 add_note(report, "failure", "Edge endpoints differ.", handle)
             if [item.value for item in mesh.attributes["max_face_material_id"].data] != node["face_ids"]:
                 add_note(report, "failure", "Source face material IDs differ.", handle)
+            if "material" in node:
+                for polygon, material_id in zip(mesh.polygons, node["face_ids"], strict=True):
+                    material = obj.material_slots[polygon.material_index].material if obj.material_slots else None
+                    if material is None or (
+                        material.get("max_material_source_name"), material.get("max_material_class"),
+                        material.get("max_material_source_id")
+                    ) != material_assignment(node, material_id):
+                        add_note(report, "failure", f"Face material assignment differs for source ID {material_id}.", handle)
+                        break
             if [item.value for item in mesh.attributes["max_source_polygon"].data] != node["face_origins"]:
                 add_note(report, "failure", "Source polygon mapping differs.", handle)
             for channel, faces in node["maps"].items():
@@ -813,12 +1572,106 @@ def validate(package, report):
     for mesh, groups_for_mesh in data_owners.items():
         if len(groups_for_mesh) != 1:
             add_note(report, "failure", f"Independent source meshes unexpectedly share {mesh!r}.")
+    validate_euler_tracks(scene, package["nodes"], objects, report, unit)
     report["imported_nodes"] = len(objects)
     report["mesh_nodes"] = sum(obj.type == "MESH" for obj in objects.values())
     report["curve_nodes"] = sum(obj.type == "CURVE" for obj in objects.values()) + len(profiles)
     report["camera_nodes"] = sum(obj.type == "CAMERA" for obj in objects.values())
     report["light_nodes"] = sum(obj.type == "LIGHT" for obj in objects.values())
+    report["native_materials"] = [
+        {"name": material.name, "source_id": material["max_material_source_id"],
+         "objects": sum(any(slot.material == material for slot in obj.material_slots) for obj in objects.values())}
+        for material in bpy.data.materials if material.get("max_material_mapping") in
+        {"principled_opaque_pilot", "vraydirt_ao_emission"}
+    ]
     report["shared_mesh_groups"] = sum(1 for mesh in bpy.data.meshes if mesh.users > 1)
+
+
+def repair_wall_cap(obj):
+    original = obj.data
+    coords = [obj.matrix_world @ v.co for v in original.vertices]
+    top = max(v.z for v in coords)
+    tolerance = POSITION_TOLERANCE_M * 1.5
+    original.calc_loop_triangles()
+    caps = [t for t in original.loop_triangles if all(abs(coords[i].z - top) < tolerance for i in t.vertices)]
+    if not caps:
+        raise ValueError("No horizontal top cap found")
+    ids = {t.polygon_index for t in caps}
+    materials = {original.polygons[i].material_index for i in ids}
+    if len(materials) != 1:
+        raise ValueError("Top caps use different materials")
+    material_index = next(iter(materials))
+    if original.materials:
+        material = original.materials[material_index]
+        if material and material.node_tree and any(n.type in {"TEX_IMAGE", "TEX_BRICK"} for n in material.node_tree.nodes):
+            raise ValueError("Textured caps require UV reconstruction")
+    used = sorted({i for t in caps for i in t.vertices})
+    indices = {v: i for i, v in enumerate(used)}
+    uv = [coords[i].xy for i in used]
+    faces = []
+    for t in caps:
+        a, b, c = (indices[i] for i in t.vertices)
+        faces.append((a, b, c) if (uv[b] - uv[a]).cross(uv[c] - uv[a]) > 0 else (a, c, b))
+    vertices, _, result, _, _, origins = delaunay_2d_cdt(uv, [], faces, 1, 1e-5)
+    triangles = [(face, sources) for face, sources in zip(result, origins, strict=True) if sources]
+    if not triangles or not any(len(sources) > 1 for _, sources in triangles):
+        raise ValueError("No overlapping cap faces found")
+    old_surface = BVHTree.FromPolygons([Vector((*v, top)) for v in uv], faces, all_triangles=True)
+    new_surface = BVHTree.FromPolygons([Vector((*v, top)) for v in vertices],
+                                      [face for face, _ in triangles], all_triangles=True)
+    lo = [min(v[i] for v in uv) for i in range(2)]
+    hi = [max(v[i] for v in uv) for i in range(2)]
+    direction = Vector((0, 0, -1))
+    for x in range(190):
+        for y in range(103):
+            point = Vector((lo[0] + (x + .37) * (hi[0] - lo[0]) / 190,
+                            lo[1] + (y + .59) * (hi[1] - lo[1]) / 103, top + 1))
+            if (old_surface.ray_cast(point, direction)[0] is None) != (new_surface.ray_cast(point, direction)[0] is None):
+                raise ValueError("Rebuilt cap changed sampled coverage")
+    replacement = original.copy()
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(replacement)
+        bm.verts.ensure_lookup_table()
+        bm.faces.ensure_lookup_table()
+        old_vertices = list(bm.verts)
+        attrs = {name: bm.faces.layers.int.get(name) for name in ("max_source_polygon", "max_face_material_id")}
+        labels = [{name: bm.faces[t.polygon_index][layer] for name, layer in attrs.items() if layer is not None}
+                  for t in caps]
+        bmesh.ops.delete(bm, geom=[bm.faces[i] for i in sorted(ids)], context="FACES_ONLY")
+        kd = KDTree(len(used))
+        for i in used:
+            kd.insert(coords[i], i)
+        kd.balance()
+        inverse = obj.matrix_world.inverted()
+        converted = []
+        for v in vertices:
+            world = Vector((*v, top))
+            _, i, distance = kd.find(world)
+            converted.append(old_vertices[i] if distance < tolerance else bm.verts.new(inverse @ world))
+        kept = 0
+        for indices, sources in triangles:
+            corners = [converted[i] for i in indices]
+            if len(set(corners)) < 3:
+                continue
+            face = bm.faces.new(corners)
+            face.material_index = material_index
+            face.smooth = False
+            for name, value in labels[sources[0]].items():
+                face[attrs[name]] = value
+            kept += 1
+        bm.normal_update()
+        bm.to_mesh(replacement)
+        replacement.update()
+    except Exception:
+        bpy.data.meshes.remove(replacement)
+        raise
+    finally:
+        bm.free()
+    original.use_fake_user = True
+    obj["max_wall_cap_original_mesh"] = original.name
+    obj.data = replacement
+    return {"object": obj.name, "removed_faces": len(ids), "new_faces": kept, "coverage_probes": 190 * 103}
 
 
 def main():
@@ -827,6 +1680,10 @@ def main():
     args.add_argument("blend", type=Path)
     args.add_argument("report", type=Path)
     args.add_argument("--max-exit-code", type=int, default=0)
+    args.add_argument("--allow-missing-material-bitmaps", action="store_true")
+    args.add_argument("--diffuse-metal-base", default="", help="Comma-separated source V-Ray material names")
+    args.add_argument("--linear-vray-diffuse", default="", help="Comma-separated V-Ray materials with linear diffuse swatches")
+    args.add_argument("--repair-wall-caps", default="", help="Comma-separated source mesh names for optional wall-cap repair")
     options = args.parse_args(sys.argv[sys.argv.index("--") + 1:])
     if options.blend.exists() or options.report.exists():
         raise FileExistsError("Use a new output directory")
@@ -841,18 +1698,48 @@ def main():
     report["max_batch_exit_code"] = options.max_exit_code
     if options.max_exit_code:
         add_note(report, "warning", "Max Batch returned a nonzero code after completing extraction. See max.log.")
-    add_note(report, "unsupported", "This static import captures one frame. Advanced renderer settings are deferred.")
-    if any("material" in node for node in package["nodes"].values()):
-        add_note(report, "unsupported", "Material placeholders preserve slots and face IDs. Shader appearance is deferred.")
+    add_note(report, "unsupported", "Only selected supported Euler animation is imported. "
+             "Advanced renderer settings are deferred.")
+    if any("material" in node and "material_definition" not in node and (
+        node["material"][1].lower() != "multimaterial"
+        or set(node["submaterials"]) - node["submaterial_definitions"].keys()
+    ) for node in package["nodes"].values()):
+        add_note(report, "unsupported", "Materials without a shader mapping use placeholders that preserve slots and face IDs.")
     for asset in package["assets"]:
         if not asset["resolved"] and asset["type"].lower().lstrip("#") != "renderoutput":
             add_note(report, "missing", f"Asset did not resolve in the extraction session: {asset['source']}")
-    build(package, report)
+    material_options = {}
+    for key in ("diffuse_metal_base", "linear_vray_diffuse"):
+        for name in getattr(options, key).split(","):
+            if name.strip():
+                material_options.setdefault(name.strip().casefold(), {})[key] = True
+    build(package, report, options.allow_missing_material_bitmaps, material_options)
     if "FINISHED" not in bpy.ops.wm.save_as_mainfile(filepath=str(options.blend.resolve())):
         raise RuntimeError("Blender failed to save")
     if "FINISHED" not in bpy.ops.wm.open_mainfile(filepath=str(options.blend.resolve()), load_ui=False):
         raise RuntimeError("Blender failed to reopen the output")
     validate(package, report)
+    cap_names = {name.strip().casefold() for name in options.repair_wall_caps.split(",") if name.strip()}
+    if cap_names and not any(note["status"] in {"failure", "missing_critical"} for note in report["notes"]):
+        repairs = []
+        for obj in bpy.context.scene.objects:
+            if obj.type == "MESH" and obj.get("max_source_name", "").casefold() in cap_names:
+                try:
+                    repairs.append(repair_wall_cap(obj))
+                except (RuntimeError, ValueError) as error:
+                    add_note(report, "failure", f"Requested wall-cap repair could not run: {error}", obj.get("max_source_id"))
+        if {entry["object"].casefold() for entry in repairs} != cap_names:
+            add_note(report, "failure", "One or more requested wall caps did not pass repair.")
+        else:
+            bpy.context.preferences.filepaths.save_version = 0
+            bpy.ops.wm.save_as_mainfile(filepath=str(options.blend.resolve()))
+            bpy.ops.wm.open_mainfile(filepath=str(options.blend.resolve()), load_ui=False)
+            for repair in repairs:
+                obj = bpy.context.scene.objects[repair["object"]]
+                original = bpy.data.meshes.get(obj.get("max_wall_cap_original_mesh", ""))
+                if original is None or len(obj.data.polygons) != len(original.polygons) - repair["removed_faces"] + repair["new_faces"]:
+                    add_note(report, "failure", "Saved wall cap or original source mesh is missing.", obj.get("max_source_id"))
+            report["wall_cap_repairs"] = repairs
     report["reopened"] = True
     report["status"] = ("failed" if any(note["status"] in {"failure", "missing_critical"} for note in report["notes"])
                         else "passed")

@@ -44,6 +44,62 @@ fn writeTriangles node pivotInverse stream =
     delete clone
 )
 
+fn writeEulerAnimation node stream =
+(
+    local rotation = node.rotation.controller
+    if classOf rotation != Euler_XYZ or rotation.axisOrder != 1 then (
+        if isAnimated node do note stream "unsupported" "Selected animation is not a native XYZ Euler track."
+        return false
+    )
+    local tracks = for axis = 1 to 3 collect (getSubAnim rotation axis).controller
+    local keyed = for track in tracks where numKeys track > 0 collect track
+    if keyed.count == 0 do return false
+    if getBeforeORT rotation != #constant or getAfterORT rotation != #constant do (
+        note stream "unsupported" "Selected Euler controller uses an unmapped out-of-range mode."
+        return false
+    )
+    for track in keyed do (
+        if getBeforeORT track != #constant or getAfterORT track != #constant do (
+            note stream "unsupported" "Selected Euler track uses an unmapped out-of-range mode."
+            return false
+        )
+        for i = 1 to (numKeys track - 1) do (
+            local a = getKey track i
+            local b = getKey track (i + 1)
+            if a.value != b.value and (a.outTangentType != #linear or b.inTangentType != #linear) do (
+                note stream "unsupported" "Selected Euler track uses an unmapped tangent type."
+                return false
+            )
+        )
+    )
+    local probes = #()
+    local first = animationRange.start as integer
+    local last = animationRange.end as integer
+    for i = 0 to 20 do appendIfUnique probes ((first + (last - first) * i / 20.0) as integer)
+    for axis = 1 to 3 do (
+        local track = tracks[axis]
+        if numKeys track == 0 then
+            format "ANIM_EULER_STATIC\t%\t%\n" (axis - 1) (formattedPrint track.value format:".9g") to:stream
+        else (
+            for i = 1 to numKeys track do (
+                local k = getKey track i
+                local tick = k.time as integer
+                appendIfUnique probes tick
+                format "ANIM_EULER_KEY\t%\t%\t%\n" (axis - 1) (formattedPrint (tick / (ticksPerFrame as float)) format:".9g") (formattedPrint k.value format:".9g") to:stream
+                if i > 1 do appendIfUnique probes (((tick + ((getKey track (i - 1)).time as integer)) / 2) as integer)
+            )
+        )
+    )
+    sort probes
+    for tick in probes do at time (1f * (tick / (ticksPerFrame as float))) (
+        format "ANIM_EULER_SAMPLE\t%" (formattedPrint (tick / (ticksPerFrame as float)) format:".9g") to:stream
+        local tm = node.transform
+        for row in #(tm.row1, tm.row2, tm.row3, tm.row4) do xyz row stream
+        format "\n" to:stream
+    )
+    true
+)
+
 fn writePoly node pivotInverse stream =
 (
     local faceCount = polyop.getNumFaces node
@@ -136,7 +192,113 @@ fn sharesObjectStack first second =
     true
 )
 
-fn extractNode node stream =
+fn writeMaterialPilot mat stream pilotNames written autoMaterials subID =
+(
+    local isVray = classOf mat == VRayMtl
+    local isStandard = classOf mat == Standardmaterial
+    local isLight = classOf mat == VRayLightMtl
+    if (not autoMaterials and (findItem pilotNames mat.name) == 0) or (not isVray and not isStandard and not isLight) do return false
+    local id = getHandleByAnim mat
+    if subID == undefined then
+        format "MATERIAL_REF\t%\n" id to:stream
+    else
+        format "SUBMAT_REF\t%\t%\n" subID id to:stream
+    if appendIfUnique written id do (
+        local diffuseMap = if isVray then mat.texmap_diffuse else if isStandard then mat.diffuseMap else undefined
+        local diffuseEnabled = if isVray then mat.texmap_diffuse_on else if isStandard then mat.diffuseMapEnable else false
+        local diffuseAmount = if isVray then mat.texmap_diffuse_multiplier else if isStandard then mat.diffuseMapAmount else 0
+        local bumpMap = if isVray then mat.texmap_bump else if isStandard then mat.bumpMap else undefined
+        local glossMap = if isVray then mat.texmap_reflectionGlossiness else undefined
+        for key in getPropNames mat do (
+            local value = try (getProperty mat key) catch (undefined)
+            if value != undefined do format "MATERIAL_PARAM\t%\t%\t%\n" id (field key) (field value) to:stream
+        )
+        for slot = 1 to getNumSubTexmaps mat do (
+            local map = getSubTexmap mat slot
+            if map != undefined do (
+                format "MATERIAL_MAP\t%\t%\t%\t%\n" id slot (field (getSubTexmapSlotName mat slot)) (field (classOf map)) to:stream
+                if isLight and classOf map == VRayDirt do (
+                    for key in getPropNames map do (
+                        local value = try (getProperty map key) catch (undefined)
+                        if value != undefined do format "MATERIAL_DIRT\t%\t%\t%\t%\n" id slot (field key) (field value) to:stream
+                    )
+                )
+                if map == diffuseMap and classOf map == Bricks do (
+                    local uv = map.coords
+                    local transform = uv.UVTransform
+                    local planarUV = uv.mappingType == 0 and uv.mapping == 0 and uv.UVW_Type == 0 and not uv.realWorldScale and
+                        uv.U_Tile and uv.V_Tile and not uv.U_Mirror and not uv.V_Mirror and not uv.Noise_On and
+                        uv.U_Angle == 0 and uv.V_Angle == 0
+                    local hasMaps = false
+                    for index = 1 to getNumSubTexmaps map where getSubTexmap map index != undefined do hasMaps = true
+                    format "MATERIAL_TILES\t%\t%\t%\t%\t%\t%\t%" id slot uv.mapChannel planarUV diffuseEnabled diffuseAmount hasMaps to:stream
+                    for vector in #(transform.row1, transform.row2, transform.row3, transform.row4) do xyz vector stream
+                    format "\n" to:stream
+                    for key in getPropNames map do (
+                        local value = try (getProperty map key) catch (undefined)
+                        if value != undefined do format "MATERIAL_TILE_PARAM\t%\t%\t%\n" id (field key) (field value) to:stream
+                    )
+                )
+                local isNormal = (map == bumpMap and classOf map == Normal_Bump and map.method == 0 and
+                    not map.flipred and not map.swap_rg and (not map.map2on or map.bump_map == undefined))
+                local isCorrection = classOf map == Color_Correction and (map == diffuseMap or map == bumpMap)
+                local bitmapMap = if isNormal then map.normal_map else if isCorrection then map.map else map
+                if classOf bitmapMap == Bitmaptexture and (map == diffuseMap or map == bumpMap or map == glossMap) do (
+                    local isBump = map == bumpMap and ((map != diffuseMap and map != glossMap) or
+                        matchPattern (getSubTexmapSlotName mat slot) pattern:"*bump*")
+                    local isGloss = map == glossMap and ((map != diffuseMap and map != bumpMap) or
+                        matchPattern (getSubTexmapSlotName mat slot) pattern:"*glossiness*")
+                    local bitmapTag = if isNormal then "MATERIAL_NORMAL_BITMAP" else if isGloss then "MATERIAL_GLOSS_BITMAP" else if isBump then "MATERIAL_BUMP_BITMAP" else "MATERIAL_BITMAP"
+                    local enabled = if isGloss then mat.texmap_reflectionGlossiness_on else if not isBump then diffuseEnabled else if isVray then mat.texmap_bump_on else mat.bumpMapEnable
+                    local amount = if isGloss then mat.texmap_reflectionGlossiness_multiplier else if not isBump then diffuseAmount else if isVray then mat.texmap_bump_multiplier else mat.bumpMapAmount
+                    if isNormal do (
+                        enabled = enabled and map.map1on
+                        amount *= map.mult_spin
+                    )
+                    local uv = bitmapMap.coords
+                    local affineUV = uv.mappingType == 0 and uv.mapping == 0 and uv.UVW_Type == 0 and not uv.realWorldScale and
+                        uv.U_Tile and uv.V_Tile and not uv.U_Mirror and not uv.V_Mirror and not uv.Noise_On and
+                        uv.U_Angle == 0 and uv.V_Angle == 0
+                    local plainUV = affineUV and
+                        uv.U_Offset == 0 and uv.V_Offset == 0 and uv.U_Tiling == 1 and uv.V_Tiling == 1 and
+                        uv.W_Angle == 0
+                    local bitmap = try (bitmapMap.bitmap) catch (undefined)
+                    local resolved = if bitmap != undefined then bitmap.filename else ""
+                    local replacement = maxOps.mxsCmdLineArgs[#materialBitmap]
+                    if replacement != undefined do (
+                        local expected = getFilenameFile bitmapMap.filename + getFilenameType bitmapMap.filename
+                        local supplied = getFilenameFile replacement + getFilenameType replacement
+                        if toLower expected == toLower supplied do resolved = replacement
+                    )
+                    local searchFolder = maxOps.mxsCmdLineArgs[#materialSearchFolder]
+                    if (resolved == "" or not doesFileExist resolved) and searchFolder != undefined and bitmapMap.filename != "" do (
+                        local filename = filenameFromPath bitmapMap.filename
+                        local candidates = for folder in #("", "ref/", "textures/") where
+                            doesFileExist (searchFolder + "/" + folder + filename) collect (searchFolder + "/" + folder + filename)
+                        if candidates.count == 1 do resolved = candidates[1]
+                    )
+                    format "%\t%\t%\t%\t%\t%\t%\t%\t%\n" bitmapTag id slot (field bitmapMap.filename) (field resolved) uv.mapChannel plainUV enabled amount to:stream
+                    if isCorrection do (
+                        for key in getPropNames map do (
+                            local value = try (getProperty map key) catch (undefined)
+                            if value != undefined do format "MATERIAL_BITMAP_CORRECTION\t%\t%\t%\t%\n" id bitmapTag (field key) (field value) to:stream
+                        )
+                    )
+                    if isNormal do format "MATERIAL_NORMAL_FLIP_GREEN\t%\t%\n" id map.flipgreen to:stream
+                    if affineUV and not plainUV and not isNormal do (
+                        local transform = uv.UVTransform
+                        format "%_UV\t%" bitmapTag id to:stream
+                        for vector in #(transform.row1, transform.row2, transform.row3, transform.row4) do xyz vector stream
+                        format "\n" to:stream
+                    )
+                )
+            )
+        )
+    )
+    true
+)
+
+fn extractNode node stream pilotNames writtenMaterials analyzeOnly autoMaterials =
 (
     local base = node.baseObject
     local category = superClassOf base
@@ -162,6 +324,10 @@ fn extractNode node stream =
     format "MATRIX" to:stream
     for row in #(tm.row1, tm.row2, tm.row3, tm.row4) do xyz row stream
     format "\n" to:stream
+    if category == GeometryClass or category == Shape do (
+        local renderable = try (if node.renderByLayer then node.layer.renderable else node.renderable) catch (undefined)
+        if renderable != undefined do format "RENDERABLE\t%\n" renderable to:stream
+    )
     if category == camera or category == light do (
         for key in getPropNames base do (
             local value = try (getProperty base key) catch (undefined)
@@ -189,11 +355,23 @@ fn extractNode node stream =
     if node.material != undefined do (
         local mat = node.material
         format "MATERIAL\t%\t%\n" (field mat.name) (field (classOf mat)) to:stream
+        format "AUDIT_MATERIAL\t%\n" (getHandleByAnim mat) to:stream
+        if autoMaterials or pilotNames.count > 0 do writeMaterialPilot mat stream pilotNames writtenMaterials autoMaterials undefined
         if classOf mat == Multimaterial do (
-            for i = 1 to mat.materialList.count where mat.materialList[i] != undefined do
-                format "SUBMAT\t%\t%\n" mat.materialIDList[i] (field mat.materialList[i].name) to:stream
+            local seenIDs = #()
+            for i = 1 to mat.materialList.count do (
+                local subID = mat.materialIDList[i]
+                local sub = mat.materialList[i]
+                if not appendIfUnique seenIDs subID then
+                    note stream "unsupported" ("Duplicate Multi/Sub-Object material ID " + (subID as string) + ". First slot retained.")
+                else if sub != undefined do (
+                    format "SUBMAT\t%\t%\t%\t%\n" subID (field sub.name) (field (classOf sub)) (getHandleByAnim sub) to:stream
+                    if autoMaterials or pilotNames.count > 0 do writeMaterialPilot sub stream pilotNames writtenMaterials autoMaterials subID
+                )
+            )
         )
     )
+    if analyzeOnly do return true
     local inversePivot = inverse tm
     case kind of (
         "mesh": (
@@ -235,6 +413,8 @@ format "SCENE\t%\t%\t%\t%\t%\t%\t%\t%\t%\t%\t%\n" \
     ((animationRange.start as float) / ticksPerFrame) ((animationRange.end as float) / ticksPerFrame) ((sliderTime as float) / ticksPerFrame) \
     frameRate renderWidth renderHeight renderPixelAspect to:stream
 format "RENDERER\t%\n" (field (classOf renderers.current)) to:stream
+if matchPattern ((classOf renderers.current) as string) pattern:"V_Ray*" and isProperty renderers.current #gi_on do
+    format "VRAY_GI\t%\n" renderers.current.gi_on to:stream
 local shotCamera = try (viewport.getCamera()) catch (undefined)
 if shotCamera != undefined do format "SHOT_CAMERA\t%\n" shotCamera.handle to:stream
 try (
@@ -260,10 +440,22 @@ for i = 0 to LayerManager.count - 1 do (
     format "LAYER\t%\t%\t%\t%\n" (field layer.name) (if parent == undefined then "" else field parent.name) layer.isHidden layer.isFrozen to:stream
 )
 local nodes = objects as array
+local materialPilot = maxOps.mxsCmdLineArgs[#materialPilot]
+local pilotNames = if materialPilot == undefined then #() else filterString materialPilot ","
+local writtenMaterials = #()
+local analyzeOnly = maxOps.mxsCmdLineArgs[#analyzeOnly] == "true"
+local autoMaterials = not analyzeOnly and maxOps.mxsCmdLineArgs[#autoMaterials] == "true"
+local animationPattern = maxOps.mxsCmdLineArgs[#animationPattern]
 for node in nodes do (
-    try (extractNode node stream) catch (note stream "failure" ("Node " + (node.handle as string) + ": " + (getCurrentException())))
+    try (
+        extractNode node stream pilotNames writtenMaterials analyzeOnly autoMaterials
+        if not analyzeOnly and animationPattern != undefined and matchPattern node.name pattern:animationPattern do
+            writeEulerAnimation node stream
+    ) catch (note stream "failure" ("Node " + (node.handle as string) + ": " + (getCurrentException())))
     format "ENDNODE\n" to:stream
 )
+if pilotNames.count > 0 and writtenMaterials.count == 0 do
+    note stream "failure" ("No assigned supported material matched the pilot: " + materialPilot)
 format "END\t%\n" nodes.count to:stream
 close stream
 format "EXTRACTION_COMPLETE %\n" nodes.count

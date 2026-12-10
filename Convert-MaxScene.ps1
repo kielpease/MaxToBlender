@@ -4,16 +4,31 @@ param(
     [Parameter(Mandatory)][string] $OutputDirectory,
     [string] $MaxBatch = 'C:\Program Files\Autodesk\3ds Max 2026\3dsmaxbatch.exe',
     [string] $Blender = 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe',
-    [switch] $FactoryStartup
+    [switch] $FactoryStartup,
+    [string] $MaterialPilot,
+    [string] $MaterialBitmap,
+    [switch] $AnalyzeOnly,
+    [switch] $IncludeAnalysis,
+    [switch] $AutoMaterials,
+    [string] $AnimationPattern,
+    [string] $DiffuseMetalBase,
+    [string] $LinearVRayDiffuse,
+    [string] $RepairWallCaps
 )
 
 $ErrorActionPreference = 'Stop'
+if ($MaterialBitmap) {
+    if (!$MaterialPilot -and !$AutoMaterials) { throw 'MaterialBitmap requires MaterialPilot or AutoMaterials.' }
+    $replacement = Get-Item -LiteralPath $MaterialBitmap
+    if ($replacement.PSIsContainer) { throw 'MaterialBitmap must be an image file.' }
+    $MaterialBitmap = $replacement.FullName
+}
 $sourceFile = Get-Item -LiteralPath $Source
 if ($sourceFile.PSIsContainer -or $sourceFile.Extension -ne '.max') {
     throw 'Source must be a .max file.'
 }
 $maxExe = (Get-Item -LiteralPath $MaxBatch).FullName
-$blenderExe = (Get-Item -LiteralPath $Blender).FullName
+$blenderExe = if (!$AnalyzeOnly) { (Get-Item -LiteralPath $Blender).FullName }
 $destination = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
 if (Test-Path -LiteralPath $destination) {
     throw 'Choose a new output directory.'
@@ -31,6 +46,7 @@ $extractor = Join-Path $PSScriptRoot 'src\extract.ms'
 $importer = Join-Path $PSScriptRoot 'src\import_scene.py'
 $sourceHash = $null
 $maxExit = $null
+$automaticMaterialMapping = $AutoMaterials -and !$AnalyzeOnly -and !$MaterialPilot
 
 try {
     $sourceHash = (Get-FileHash -LiteralPath $sourceFile.FullName).Hash
@@ -40,7 +56,23 @@ try {
     }
     Push-Location -LiteralPath $sourceFile.DirectoryName
     try {
-        & $maxExe $extractor -safescene on -listenerlog $listener -log $maxLog -mxsString "source:$copy" -mxsString "package:$package" | Out-Null
+        # Max Batch embeds mxsString values in MAXScript string literals.
+        $sourceArgument = $copy.Replace('\', '/')
+        $packageArgument = $package.Replace('\', '/')
+        $maxArgs = @($extractor, '-safescene', 'on', '-listenerlog', $listener, '-log', $maxLog,
+            '-mxsString', "source:$sourceArgument", '-mxsString', "package:$packageArgument")
+        if ($MaterialPilot) { $maxArgs += @('-mxsString', "materialPilot:$MaterialPilot") }
+        if ($automaticMaterialMapping) { $maxArgs += @('-mxsString', 'autoMaterials:true') }
+        if ($automaticMaterialMapping) {
+            $maxArgs += @('-mxsString', ('materialSearchFolder:' + $sourceFile.DirectoryName.Replace('\', '/')))
+        }
+        if ($AnalyzeOnly) { $maxArgs += @('-mxsString', 'analyzeOnly:true') }
+        if ($AnimationPattern -and !$AnalyzeOnly) { $maxArgs += @('-mxsString', "animationPattern:$AnimationPattern") }
+        if ($MaterialBitmap) {
+            $bitmapArgument = $MaterialBitmap.Replace('\', '/')
+            $maxArgs += @('-mxsString', "materialBitmap:$bitmapArgument")
+        }
+        & $maxExe @maxArgs | Out-Null
         $maxExit = $LASTEXITCODE
     } finally {
         Pop-Location
@@ -57,10 +89,26 @@ try {
     if ($maxExit -ne 0) {
         Write-Warning "3ds Max returned $maxExit after writing the extraction completion marker. See max.log."
     }
+    if ($AnalyzeOnly -or $IncludeAnalysis) {
+        $audit = & (Join-Path $PSScriptRoot 'src\Read-MaxAudit.ps1') -Package $package -Source $sourceFile.FullName
+        $audit.source_sha256 = $sourceHash
+        $audit.max_batch_exit_code = $maxExit
+        $auditReport = if ($AnalyzeOnly) { $report } else { Join-Path $destination 'analysis-report.json' }
+        $audit | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $auditReport -Encoding UTF8
+        if ($audit.status -eq 'failed') { throw "Max audit reported failures. See $auditReport." }
+        if ($AnalyzeOnly) {
+            Write-Output $report
+            return
+        }
+    }
     $blenderArgs = @('-b')
     if ($FactoryStartup) { $blenderArgs += '--factory-startup' }
     $blenderArgs += @('--python-exit-code', '1', '--python', $importer, '--',
         $package, $blend, $report, "--max-exit-code=$maxExit")
+    if ($automaticMaterialMapping) { $blenderArgs += '--allow-missing-material-bitmaps' }
+    if ($DiffuseMetalBase) { $blenderArgs += @('--diffuse-metal-base', $DiffuseMetalBase) }
+    if ($LinearVRayDiffuse) { $blenderArgs += @('--linear-vray-diffuse', $LinearVRayDiffuse) }
+    if ($RepairWallCaps) { $blenderArgs += @('--repair-wall-caps', $RepairWallCaps) }
     & $blenderExe @blenderArgs
     $blenderExit = $LASTEXITCODE
     if (Test-Path -LiteralPath $report -PathType Leaf) {
