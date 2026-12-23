@@ -49,6 +49,8 @@ Wall meshes identified by the object or layer name are checked for overlapping h
 
 V-Ray plane lights in Radiant power or Default (image) mode convert to normalized Cycles area lights. Radiant power uses `1.44 × source watts`. Default (image) uses `3.16 × source multiplier × light area in m²`. Other unit modes and older packages without unit information use the reported preview mapping.
 
+V-Ray light color values are divided by 255 to recover the source linear RGB. Light power and camera exposure are applied separately.
+
 V-Ray plane lights map Affect Reflections to Cycles Glossy ray visibility. Turning Glossy off also suppresses the light's separate V-Ray specular contribution. The source settings are retained in light metadata.
 
 When the source V-Ray scene disables GI, the converter sets Cycles Diffuse Bounces to zero and assigns a black World with zero strength. GI-enabled scenes retain the Blender startup World and bounce settings.

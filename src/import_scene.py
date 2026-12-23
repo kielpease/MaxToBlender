@@ -1269,6 +1269,11 @@ def clear_startup_scene(scene):
         scene.collection.children.unlink(child)
 
 
+def vray_light_rgb(node):
+    # Max exposes V-Ray light RGB on a 0–255 scale. The V-Ray export uses it as linear RGB.
+    return tuple(channel / 255 for channel in node.get("shot_color", (255, 255, 255)))
+
+
 def light_power_mapping(props, unit):
     if props["type"] != "0":
         return 100, None, "A point light with a shadow radius approximates the V-Ray sphere."
@@ -1312,8 +1317,7 @@ def shot_data(node, unit, report):
             light.size_y = float(props["sizewidth"]) * unit
         else:
             light.shadow_soft_size = float(props["size0"]) * unit
-        rgb = node.get("shot_color", (255, 255, 255))
-        light.color = linear_rgb(rgb)
+        light.color = vray_light_rgb(node)
         watts_per_multiplier, normalize, description = light_power_mapping(props, unit)
         if plane:
             light.normalize = normalize
@@ -1431,7 +1435,7 @@ def apply_camera_exposure(scene, package, objects, report):
     if not settings:
         return
     scene["max_exposure_properties"] = json.dumps(settings)
-    if not package["renderer"].casefold().startswith("v_ray_7") or (
+    if not package["renderer"].casefold().startswith(("v_ray_7", "v_ray_gpu_7")) or (
         settings.get("active"), settings.get("use_physical_camera_controls"), settings.get("use_global_ev"),
         settings.get("physical_scale_mode"), float(settings.get("physical_scale", 0)),
         float(settings.get("ev_compensation", 0)),
@@ -1712,6 +1716,9 @@ def validate(package, report):
             if error > 0.1:
                 add_note(report, "failure", "Camera framing exceeds 0.1 px on the source field-of-view probes.", handle)
         elif obj.type == "LIGHT":
+            if any(abs(actual - expected) > 1e-6
+                   for actual, expected in zip(obj.data.color, vray_light_rgb(node), strict=True)):
+                add_note(report, "failure", "Light color differs from the source linear RGB.", handle)
             visible = props.get("invisible") != "true"
             if (obj.visible_camera, obj.visible_transmission) != (visible, visible):
                 add_note(report, "failure", "The light ray visibility differs from its source setting.", handle)
