@@ -1050,12 +1050,25 @@ def mesh_from_node(node, unit, materials, report, allow_missing_bitmaps, materia
             edge.use_edge_sharp = any(not (group & other)
                                       for i, group in enumerate(adjoining) for other in adjoining[i + 1:])
 
-    # Cycles can shade smooth quads differently even when every corner normal matches the face normal.
-    if (node["class"].lower() in {"box", "editable_poly"} and len(mesh.vertices) == 8 and len(mesh.polygons) == 6
-            and all(poly.loop_total == 4 for poly in mesh.polygons)
-            and all(len(groups) == 2 and not (groups[0] & groups[1]) for groups in by_edge.values())):
-        for poly in mesh.polygons:
-            poly.use_smooth = False
+    # Flat shading avoids Cycles shading artifacts on planar faces with face-aligned corner normals.
+    # Evaluate the original corner normals before changing any smooth flags.
+    corners = mesh.corner_normals
+    flat_faces = []
+    for poly in mesh.polygons:
+        if not poly.use_smooth:
+            continue
+        normal = poly.normal
+        if not normal.length_squared or any(
+            (corners[index].vector - normal).length_squared > 1e-8 for index in poly.loop_indices
+        ):
+            continue
+        origin = mesh.vertices[poly.vertices[0]].co
+        if all(abs(normal.dot(mesh.vertices[index].co - origin)) <= 1e-5 for index in poly.vertices):
+            flat_faces.append(poly)
+    for poly in flat_faces:
+        poly.use_smooth = False
+    if flat_faces:
+        mesh["max_planar_faces_shaded_flat"] = len(flat_faces)
 
     for channel, faces in sorted(node["maps"].items()):
         if not valid_map_faces(node, channel):
