@@ -7,7 +7,7 @@ Use `main` as the integration branch. The supported workflow converts legacy 3ds
 - The local AHU V-Ray comparison used the converter's hierarchy and geometry alongside editable V-Ray materials, source lights, and the original HDRI sphere. The comparison is a separate Blender file. It does not add a V-Ray output mode to the repository.
 - Match the source shot at frame 0 on `PhysCamera002`. Lights 001, 003, 005, and 006 are on. Lights 002 and 004 are off. The HDRI multiplier is 0.9, and the progressive noise threshold is 0.01.
 - With light 001 only and both hosts using V-Ray CPU, the neutral diffuse test matched at the median. Restoring the source materials, GI, and HDRI left Blender 1.3% darker overall and 5.6% darker in the middle duct at the median. The original Max GPU configuration was approximately 32% brighter than Max CPU in that duct. Use the matched Max CPU settings for the next native Cycles comparison.
-- The two V-Ray comparison slots `DuctsExterior [ID 3]` and `Motor` still need assignment verification. The all-lights CPU clay comparison is complete. A matched CPU beauty comparison with the original materials and an external-machine smoke test remain open.
+- The two V-Ray comparison slots `DuctsExterior [ID 3]` and `Motor` still need assignment verification. The all-lights CPU clay and beauty comparisons are complete for this AHU shot. The external-machine smoke test remains open.
 
 ## AHU Cycles lighting baseline
 
@@ -20,3 +20,20 @@ Use `main` as the integration branch. The supported workflow converts legacy 3ds
 - The updated importer passed saved-package regressions for AHU and Building 8441 on Blender 5.2.5 LTS. Both outputs reopened, and 8441 retained its wall-cap repair. The Cycles clay comparison ran with factory startup and no V-Ray add-on enabled.
 
 The local archive `local-review-archive/AHU-Clay-Baseline-2026-12-23/` holds the reference EXRs, Blender comparison files, test scripts, and import report. The archive is excluded from Git. The locally packaged converter ZIP corresponds to source commit `6aa1de8`.
+
+## AHU shader findings
+
+Use the calibrated lighting above and compare Max V-Ray CPU, Blender V-Ray CPU, and native Cycles on the same linear exposure basis. The current shader variants are offline tests.
+
+- **Duct Int.** A 90% reflection fade using the source 0.3048 m distance and 1.0 falloff came within 5% of Blender V-Ray in both isolated duct patches. With all lights, GI, and HDRI on, Cycles was 9% darker in the middle duct and 16% brighter in the upper duct than Max V-Ray. The V-Ray HDRI on/off pair added almost no brightness to the duct interiors. Cycles added 0.0140 in the upper duct and 0.0052 in the middle duct.
+- **AluminumWorn.** Source linear Diffuse RGB as Base Color, with source-derived roughness 0.245 and metalness 0.92, was the best tested candidate. The isolated Blender V-Ray patch matched Max within 0.3% at the median. Face-masked Cycles housing brightness remained about 13% darker than Max in the full shot. The hottest pixels in the original crop belonged to Duct Int behind the fan. Reducing AluminumWorn reflections darkened its midtones.
+- **CopperRed.** Linear Diffuse reached 96% of Max's median brightness across 173 blade pixels, compared with 50% for the current mapping and 117% when both Diffuse and Reflection RGB were treated as linear. The candidate leaned redder, and only five sampled pixels were clear of blade edges. The HDRI added less to the copper in Cycles than in V-Ray, while the top-panel contribution was close. A global HDRI adjustment would change regions that already agree.
+
+### Next tests
+
+1. Compare the 90% duct fade with a full cutoff at one foot. Render each with HDRI on and off and use the top panel and copper as controls.
+2. Render a higher-resolution copper blade crop in all three renderers. Measure blade interiors separately from edges.
+3. Run a full-shot regression with the selected duct, aluminum, and copper variants. Check the blue filter and top panel alongside the target materials.
+4. Validate on a second scene with a reflection-distance-limited material and a different metallic finish before promoting any candidate to a general converter rule.
+
+Reference EXRs and measurement scripts are archived locally under `local-review-archive/AHU-Shader-Comparisons/`.
