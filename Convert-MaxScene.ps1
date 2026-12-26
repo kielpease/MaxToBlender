@@ -13,10 +13,18 @@ param(
     [string] $AnimationPattern,
     [string] $DiffuseMetalBase,
     [string] $LinearVRayDiffuse,
-    [string] $RepairWallCaps
+    [string] $RepairWallCaps,
+    [string] $LinearVRayReflection,
+    [switch] $ApplyMaxCameraExposure,
+    [switch] $ZeroExposure,
+    [switch] $DisableHDRIDiffuse,
+    [switch] $UseAgX
 )
 
 $ErrorActionPreference = 'Stop'
+if ($ApplyMaxCameraExposure -and $ZeroExposure) {
+    throw 'Choose either Max camera exposure or zero exposure.'
+}
 $sourceFile = Get-Item -LiteralPath $Source
 if ($sourceFile.PSIsContainer -or $sourceFile.Extension -ne '.max') {
     throw 'Source must be a .max file.'
@@ -108,6 +116,11 @@ try {
     if ($automaticMaterialMapping) { $blenderArgs += '--allow-missing-material-bitmaps' }
     if ($DiffuseMetalBase) { $blenderArgs += @('--diffuse-metal-base', $DiffuseMetalBase) }
     if ($LinearVRayDiffuse) { $blenderArgs += @('--linear-vray-diffuse', $LinearVRayDiffuse) }
+    if ($LinearVRayReflection) { $blenderArgs += @('--linear-vray-reflection', $LinearVRayReflection) }
+    if ($ApplyMaxCameraExposure) { $blenderArgs += '--apply-max-camera-exposure' }
+    if ($ZeroExposure) { $blenderArgs += '--zero-exposure' }
+    if ($DisableHDRIDiffuse) { $blenderArgs += '--disable-hdri-diffuse' }
+    if ($UseAgX) { $blenderArgs += '--use-agx' }
     if ($RepairWallCaps) { $blenderArgs += @('--repair-wall-caps', $RepairWallCaps) }
     & $blenderExe @blenderArgs
     $blenderExit = $LASTEXITCODE

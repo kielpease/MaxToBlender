@@ -44,12 +44,18 @@ foreach ($source in $job.sources) {
             $row.status = 'Skipped'
         } else {
             $params = @{Source = $source; OutputDirectory = $details; AnalyzeOnly = !$convert; IncludeAnalysis = ($analyze -and $convert); AutoMaterials = $convert}
-            foreach ($key in 'MaxBatch', 'Blender', 'MaterialPilot', 'MaterialBitmap') {
+            foreach ($key in 'MaxBatch', 'Blender', 'MaterialPilot', 'MaterialBitmap', 'LinearVRayDiffuse', 'LinearVRayReflection') {
                 if ($job.$key) { $params[$key] = $job.$key }
             }
+            if ($convert -and $job.ApplyMaxCameraExposure) { $params.ApplyMaxCameraExposure = $true }
+            if ($convert -and $job.ZeroExposure) { $params.ZeroExposure = $true }
+            if ($convert -and $job.DisableHDRIDiffuse) { $params.DisableHDRIDiffuse = $true }
+            if ($convert -and $job.UseAgX) { $params.UseAgX = $true }
             if (!$convert) {
                 $params.Remove('MaterialPilot')
                 $params.Remove('MaterialBitmap')
+                $params.Remove('LinearVRayDiffuse')
+                $params.Remove('LinearVRayReflection')
             }
             $row.report = Join-Path $details 'conversion-report.json'
             & $converter @params | Out-Null

@@ -686,8 +686,8 @@ def build_arnold_standard_surface(material, node, report):
              "source metadata.", node["source_id"])
 
 
-def apply_floor_reflection_fade(floor_group, distance, falloff, metalness):
-    group = floor_group.node_tree
+def apply_reflection_fade(surface_group, distance, falloff, metalness, retained_strength):
+    group = surface_group.node_tree
     nodes, links = group.nodes, group.links
     shader = next(node for node in nodes if node.type == "BSDF_PRINCIPLED")
     def node(kind, label, position):
@@ -696,8 +696,8 @@ def apply_floor_reflection_fade(floor_group, distance, falloff, metalness):
         result.location = position
         return result
 
-    geom = node("ShaderNodeNewGeometry", "Floor shading position and incoming ray", (-850, -585))
-    incoming = node("ShaderNodeVectorMath", "Camera-to-floor direction", (-635, -585))
+    geom = node("ShaderNodeNewGeometry", "Shading position and incoming ray", (-850, -585))
+    incoming = node("ShaderNodeVectorMath", "Incoming ray direction", (-635, -585))
     incoming.operation = "SCALE"
     incoming.inputs["Scale"].default_value = -1
     links.new(geom.outputs["Incoming"], incoming.inputs[0])
@@ -706,7 +706,7 @@ def apply_floor_reflection_fade(floor_group, distance, falloff, metalness):
     links.new(incoming.outputs["Vector"], reflect.inputs[0])
     links.new(geom.outputs["Normal"], reflect.inputs[1])
 
-    offset = node("ShaderNodeVectorMath", "Start 0.1 mm above the floor surface", (-635, -800))
+    offset = node("ShaderNodeVectorMath", "Start 0.1 mm above the surface", (-635, -800))
     offset.operation = "SCALE"
     offset.inputs["Scale"].default_value = 0.0001
     links.new(geom.outputs["True Normal"], offset.inputs[0])
@@ -726,16 +726,16 @@ def apply_floor_reflection_fade(floor_group, distance, falloff, metalness):
     fade.inputs["To Min"].default_value = 1
     fade.inputs["To Max"].default_value = 0
     links.new(ray.outputs["Hit Distance"], fade.inputs["Value"])
-    gate = node("ShaderNodeMath", "Fade the floor reflection", (215, -585))
+    gate = node("ShaderNodeMath", "Fade the reflection", (215, -585))
     gate.operation = "MULTIPLY"
     links.new(ray.outputs["Is Hit"], gate.inputs[0])
     links.new(fade.outputs[0], gate.inputs[1])
-    no_reflection = node("ShaderNodeBsdfDiffuse", "Diffuse floor beyond the reflection range", (430, -730))
-    color = floor_group.inputs["Diffuse Color"].default_value
+    no_reflection = node("ShaderNodeBsdfDiffuse", "Diffuse beyond the reflection range", (430, -730))
+    color = surface_group.inputs["Diffuse Color"].default_value
     no_reflection.inputs["Color"].default_value = (*(c * (1 - metalness) for c in color[:3]), 1)
     mix = node("ShaderNodeMixShader", "Apply reflection falloff", (650, 100))
-    strength = node("ShaderNodeMapRange", "80% fade, retain 20% at full distance", (410, -540))
-    strength.inputs["To Min"].default_value = 0.2
+    strength = node("ShaderNodeMapRange", f"Retain {retained_strength:.0%} at full distance", (410, -540))
+    strength.inputs["To Min"].default_value = retained_strength
     links.new(gate.outputs[0], strength.inputs["Value"])
     links.new(strength.outputs[0], mix.inputs[0])
     links.new(no_reflection.outputs[0], mix.inputs[1])
@@ -746,7 +746,7 @@ def apply_floor_reflection_fade(floor_group, distance, falloff, metalness):
 
 
 def build_material_pilot(material, node, report, allow_missing_bitmaps, unit, diffuse_metal_base=False,
-                         linear_vray_diffuse=False, floor_reflection_fade=False):
+                         linear_vray_diffuse=False, floor_reflection_fade=False, linear_vray_reflection=False):
     source = node["material_definition"]
     params = source["params"]
     material["max_material_source_id"] = node["material_ref"]
@@ -839,7 +839,11 @@ def build_material_pilot(material, node, report, allow_missing_bitmaps, unit, di
         metallic = float(params["reflection_metalness"])
         glossiness = float(params["reflection_glossiness"])
         roughness = glossiness if params["brdf_useroughness"] == "true" else 1 - glossiness
-        reflect = material_rgb(params["reflection"])
+        reflect = material_rgb(params["reflection"], source_is_linear=linear_vray_reflection)
+        if linear_vray_reflection:
+            material["max_reflection_color_encoding"] = "linear"
+            add_note(report, "approximation", "Selected V-Ray reflection swatch is treated as linear RGB.",
+                     node["source_id"])
         ior = float(params["reflection_ior"] if params["reflection_lockior"] == "false" else params["refraction_ior"])
     use_linear_diffuse = linear_vray_diffuse and not glass and not supported_map and not use_tiles
     diffuse_metal_base = diffuse_metal_base or (
@@ -848,8 +852,8 @@ def build_material_pilot(material, node, report, allow_missing_bitmaps, unit, di
     diffuse = refraction if glass else material_rgb(params["diffuse"], source_is_linear=use_linear_diffuse)
     if use_linear_diffuse:
         material["max_diffuse_color_encoding"] = "linear"
-        add_note(report, "approximation", "Selected V-Ray diffuse swatch is treated as linear RGB, verified on Maui. "
-                 "Reflection and texture color handling use their existing mappings.", node["source_id"])
+        add_note(report, "approximation", "Selected V-Ray diffuse swatch is treated as linear RGB.",
+                 node["source_id"])
     base = diffuse if diffuse_metal_base else tuple(
         d * (1 - metallic) + r * metallic for d, r in zip(diffuse, reflect, strict=True)
     )
@@ -898,22 +902,26 @@ def build_material_pilot(material, node, report, allow_missing_bitmaps, unit, di
         tree.links.new(shader.outputs["Surface"], output.inputs["Surface"])
         color_input = shader.inputs["Diffuse Color"]
         add_note(report, "approximation", "V-Ray reflection RGB drives the metallic color and the dielectric specular "
-                 "strength and tint. Fresnel overrides remain source metadata. Reflection distance and falloff "
-                 "are approximated on the two validated floorplan materials and retained as metadata elsewhere.",
+                 "strength and tint. Fresnel overrides remain source metadata.",
                  node["source_id"])
     color_input.default_value = (*diffuse, 1)
-    if floor_reflection_fade and not (standard or glass or source["maps"]):
+    if not standard and params.get("reflection_dimdistance_on") == "true":
         distance = float(params.get("reflection_dimdistance", 0)) * unit
         falloff = float(params.get("reflection_dimdistance_falloff", 0))
-        if params.get("reflection_dimdistance_on") == "true" and distance > 0 and 0 < falloff <= 1:
-            if hasattr(bpy.types, "ShaderNodeRaycast"):
+        if glass or source["maps"] or not (math.isfinite(distance) and distance > 0 and 0 < falloff <= 1):
+            add_note(report, "unsupported", "V-Ray reflection distance is retained as metadata for mapped or "
+                     "transmissive materials and unsupported fade ranges.", node["source_id"])
+        elif hasattr(bpy.types, "ShaderNodeRaycast"):
+            retained_strength = 0.2 if floor_reflection_fade else 0.1
+            if floor_reflection_fade:
                 shader.inputs["Roughness"].default_value = 0.14
-                apply_floor_reflection_fade(shader, distance, falloff, metallic)
-                add_note(report, "approximation", "Floor reflection uses an 80% Cycles Raycast fade "
-                         f"over {distance:.3f} m with source falloff {falloff:g} and roughness 0.14.", node["source_id"])
-            else:
-                add_note(report, "unsupported", "This Blender version lacks the shader Raycast node. "
-                         "The floor keeps its source roughness and regular Principled mapping.", node["source_id"])
+            apply_reflection_fade(shader, distance, falloff, metallic, retained_strength)
+            add_note(report, "approximation", f"V-Ray reflection distance uses a Cycles Raycast fade over "
+                     f"{distance:.3f} m with source falloff {falloff:g} and {retained_strength:.0%} retained "
+                     "at full distance. The probe follows the ideal reflected ray.", node["source_id"])
+        else:
+            add_note(report, "unsupported", "This Blender version lacks the shader Raycast node. "
+                     "V-Ray reflection distance and falloff are retained as source metadata.", node["source_id"])
 
     if use_tiles:
         shader.location = (285, 155)
@@ -1430,7 +1438,7 @@ def validate_euler_tracks(scene, nodes, objects, report, unit):
                   max_animation_probe_error_m=max(error_by_handle.values(), default=0))
 
 
-def apply_camera_exposure(scene, package, objects, report):
+def import_camera_exposure(scene, package, objects, report, apply_max_camera_exposure):
     settings = package.get("exposure_properties")
     if not settings:
         return
@@ -1458,13 +1466,17 @@ def apply_camera_exposure(scene, package, objects, report):
             add_note(report, "approximation", "Calibrated exposure is stored on each supported camera. "
                      "The source does not identify one calibrated exposure for the scene.")
         return
+    if not apply_max_camera_exposure:
+        report["available_max_camera_exposure_stops"] = value
+        return
     scene.view_settings.exposure = value
     report["cycles_target_ev_exposure_stops"] = value
     add_note(report, "approximation", "Scene exposure uses 9.04 minus the source Target EV. "
              "V-Ray tone curves and white balance are outside this calibration.", selected)
 
 
-def build(package, report, allow_missing_bitmaps, material_options):
+def build(package, report, allow_missing_bitmaps, material_options, apply_max_camera_exposure=False,
+          disable_hdri_diffuse=False):
     scene = bpy.context.scene
     clear_startup_scene(scene)
     unit = configure_scene(scene, package["scene"], package["renderer"])
@@ -1555,6 +1567,11 @@ def build(package, report, allow_missing_bitmaps, material_options):
                     obj.visible_camera = primary
                     obj.visible_diffuse = obj.visible_glossy = obj.visible_transmission = secondary
                     obj["max_viewport_backface_culling"] = cull
+                if disable_hdri_diffuse:
+                    obj.visible_diffuse = False
+                    report.setdefault("hdri_diffuse_disabled", []).append(handle)
+                    add_note(report, "approximation", "HDRI mesh diffuse ray visibility was disabled by request.",
+                             handle)
             obj.hide_render = node["hidden"] or not node.get("renderable", True)
             obj.hide_select = node["frozen"]
             if obj.name != node["name"]:
@@ -1624,7 +1641,7 @@ def build(package, report, allow_missing_bitmaps, material_options):
             scene.render.engine = "CYCLES"
         else:
             add_note(report, "failure", "The source viewport camera could not be assigned.", package["shot_camera"])
-    apply_camera_exposure(scene, package, objects, report)
+    import_camera_exposure(scene, package, objects, report, apply_max_camera_exposure)
     for handle, obj in objects.items():
         obj.hide_set(package["nodes"][handle]["hidden"])
     for obj in bpy.data.objects:
@@ -1818,11 +1835,14 @@ def validate(package, report):
                                  handle)
                     if "emitter_visibility" in node:
                         primary, secondary, _ = node["emitter_visibility"]
+                        diffuse = secondary and handle not in report.get("hdri_diffuse_disabled", ())
                         if (obj.visible_camera, obj.visible_diffuse, obj.visible_glossy, obj.visible_transmission) != (
-                            primary, secondary, secondary, secondary
+                            primary, diffuse, secondary, secondary
                         ):
-                            add_note(report, "failure", "HDRI mesh ray visibility differs from the source mapping.",
+                            add_note(report, "failure", "HDRI mesh ray visibility differs from the expected mapping.",
                                      handle)
+                    elif handle in report.get("hdri_diffuse_disabled", ()) and obj.visible_diffuse:
+                        add_note(report, "failure", "HDRI mesh diffuse override did not survive saving.", handle)
                 if "max_diffuse_bitmap_uv" not in material:
                     continue
                 uv_name = material["max_diffuse_bitmap_uv"]
@@ -2003,6 +2023,14 @@ def main():
     args.add_argument("--allow-missing-material-bitmaps", action="store_true")
     args.add_argument("--diffuse-metal-base", default="", help="Comma-separated source V-Ray material names")
     args.add_argument("--linear-vray-diffuse", default="", help="Comma-separated V-Ray materials with linear diffuse swatches")
+    args.add_argument("--linear-vray-reflection", default="", help="Comma-separated V-Ray materials with linear reflection swatches")
+    exposure = args.add_mutually_exclusive_group()
+    exposure.add_argument("--apply-max-camera-exposure", action="store_true",
+                          help="Apply calibrated Max camera exposure to the Blender scene")
+    exposure.add_argument("--zero-exposure", action="store_true", help="Set Blender scene exposure to zero")
+    args.add_argument("--disable-hdri-diffuse", action="store_true",
+                      help="Disable diffuse ray visibility for converted HDRI emission meshes")
+    args.add_argument("--use-agx", action="store_true", help="Use AgX with no look instead of the startup view transform")
     args.add_argument("--repair-wall-caps", default="", help="Comma-separated source mesh names for optional wall-cap repair")
     options = args.parse_args(sys.argv[sys.argv.index("--") + 1:])
     if options.blend.exists() or options.report.exists():
@@ -2029,11 +2057,20 @@ def main():
         if not asset["resolved"] and asset["type"].lower().lstrip("#") != "renderoutput":
             add_note(report, "missing", f"Asset did not resolve in the extraction session: {asset['source']}")
     material_options = {"floor": {"floor_reflection_fade": True}}
-    for key in ("diffuse_metal_base", "linear_vray_diffuse"):
+    for key in ("diffuse_metal_base", "linear_vray_diffuse", "linear_vray_reflection"):
         for name in getattr(options, key).split(","):
             if name.strip():
                 material_options.setdefault(name.strip().casefold(), {})[key] = True
-    build(package, report, options.allow_missing_material_bitmaps, material_options)
+    build(package, report, options.allow_missing_material_bitmaps, material_options, options.apply_max_camera_exposure,
+          options.disable_hdri_diffuse)
+    if options.use_agx:
+        view = bpy.context.scene.view_settings
+        view.view_transform = "AgX"
+        view.look = "None"
+        report["cycles_view_transform_override"] = "AgX"
+    if options.zero_exposure:
+        bpy.context.scene.view_settings.exposure = 0.0
+        report["cycles_exposure_override_stops"] = 0.0
     if "FINISHED" not in bpy.ops.wm.save_as_mainfile(filepath=str(options.blend.resolve())):
         raise RuntimeError("Blender failed to save")
     if "FINISHED" not in bpy.ops.wm.open_mainfile(filepath=str(options.blend.resolve()), load_ui=False):

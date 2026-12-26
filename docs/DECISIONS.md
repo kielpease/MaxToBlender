@@ -269,3 +269,8 @@ For new decisions record date, status, question, decision, rationale, alternativ
 ### 2026-12-23 — Planar face shading
 
 - **Accepted and tested.** Generalize the six-face box shading fix to imported planar faces whose evaluated corner normals are aligned with the face normal. Keep the Max smoothing groups in mesh metadata and preserve smooth shading where the corner normals vary. The AHU package passed validation and reopened in Blender 5.2.5 LTS. With light 001 at the diagnostic 16.8 W and zero World background strength, the corrected far-right duct and top panel measured within 3% and 5% of the exposure-normalized Max V-Ray clay reference. The AHU test power is a calibration trial.
+
+### 2026-12-26 — AHU material and lighting conversion
+
+- **Accepted and tested.** Use the exported Dim Distance and Dim Falloff for supported unmapped opaque VRayMtl surfaces. The Cycles raycast approximates the ideal reflected direction and retains 10% of the original shader outside the fade. Preserve the existing Floor calibration. The AHU duct used its source one-foot distance and 0.22 roughness.
+- **Accepted and tested.** Select verified linear diffuse and reflection swatches independently by material. Preserve the default mapping for unselected swatches. Keep Blender startup settings by default and allow explicit overrides for Max camera exposure, zero exposure, AgX without a look, and converted HDRI meshes' diffuse ray visibility. The owner approved the fresh AHU comparison using zero exposure, AgX, and disabled HDRI diffuse rays. The AHU fan-light calibration remains a review-scene adjustment.

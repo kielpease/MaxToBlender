@@ -15,7 +15,9 @@ Select a scene and click **Open log** to open its Max Batch log in Notepad. If t
 
 The CSV and Blender destination checkboxes are off by default. With one scene queued, either checkbox lets you choose the folder and filename for that output. With multiple scenes queued, each checkbox lets you choose a common folder for that output and keeps each source basename.
 
-Expand **Advanced settings** for executable paths, Material pilot, and Bitmap override. The executable fields are optional when Max and Blender use the default installation paths. Leave **Material pilot** blank to convert supported, directly assigned Standard and VRayMtl shaders automatically. Enter a comma-separated list to limit conversion to specific material names. Use **Bitmap override** to point to a relocated diffuse bitmap with the same filename. Materials outside the supported mapping still use placeholders that preserve material slots and face assignments.
+Expand **Advanced settings** for executable paths and material overrides. The executable fields are optional when Max and Blender use the default installation paths. Leave **Material pilot** blank to convert supported, directly assigned Standard and VRayMtl shaders automatically. Enter a comma-separated list to limit conversion to specific material names. Use **Bitmap override** to point to a relocated diffuse bitmap with the same filename. Materials outside the supported mapping still use placeholders that preserve material slots and face assignments.
+
+Use **Linear diffuse** and **Linear reflection** to list V-Ray materials whose respective source swatches are already linear. Enter comma-separated Max material names. Each option applies to the corresponding constant color swatch. Leave the fields blank to retain the standard color mapping. From PowerShell, use `-LinearVRayDiffuse` and `-LinearVRayReflection`.
 
 If automatic conversion cannot find a supported diffuse bitmap, it uses the source material's diffuse color and records the missing file in the report.
 
@@ -35,7 +37,7 @@ The supported stacked Max Tiles preset converts to an editable Brick Texture usi
 
 Unmapped V-Ray Coat converts to editable Principled Coat Weight, Roughness, IOR, and Tint. Basic Max Color Correction wrappers around a diffuse or bump bitmap map to editable Blender Brightness/Contrast nodes in source order, with the original UVs. The importer supports up to eight wrappers. Hue shifts, channel remapping, and advanced lightness modes are outside this mapping. Pass `-mxsString "nestedCorrection:true"` to the bitmap fixture to exercise one and two wrappers with V-Ray GI enabled.
 
-Supported opaque VRayMtl shaders expose Diffuse Color, Reflection Color, Metalness, Roughness, and Reflection IOR in an editable shader group. Unmapped metallic surfaces use Diffuse for Principled Base Color and retain the source Metalness. An unmapped opaque `Floor` material with enabled reflection distance and supported falloff uses an 80% Cycles Raycast fade and 0.14 roughness. Other materials retain distance and falloff as source metadata. A VRayLightMtl with a supported VRayDirt Light Color map becomes an Ambient Occlusion and Emission shader. Its radius is converted to Blender units, while the V-Ray falloff and distribution remain source metadata.
+Supported opaque VRayMtl shaders expose Diffuse Color, Reflection Color, Metalness, Roughness, and Reflection IOR in an editable shader group. Unmapped metallic surfaces use Diffuse for Principled Base Color and retain the source Metalness. Unmapped opaque materials with enabled Dim Distance and supported falloff use the exported distance and falloff to drive a Cycles Raycast fade. The probe follows the ideal reflected ray. It retains 10% of the original shader at full distance and preserves source roughness. The existing `Floor` mapping retains its calibrated 20% and roughness 0.14. Mapped or transmissive materials retain distance and falloff as source metadata. A VRayLightMtl with a supported VRayDirt Light Color map becomes an Ambient Occlusion and Emission shader. Its radius is converted to Blender units, while the V-Ray falloff and distribution remain source metadata.
 
 A VRayLightMtl with a direct HDR or EXR Light Color bitmap and supported explicit UVs converts to mesh emission in Cycles. The converter packs the linear image and keeps the source mapping, emission multiplier, sidedness, and primary and secondary ray visibility.
 
@@ -55,7 +57,9 @@ V-Ray plane lights map Affect Reflections to Cycles Glossy ray visibility. Turni
 
 When the source V-Ray scene disables GI, the converter sets Cycles Diffuse Bounces to zero and assigns a black World with zero strength. GI-enabled scenes retain the Blender startup World and bounce settings.
 
-For the calibrated V-Ray 7 Physical Camera Target EV setup, Blender exposure is `9.04 − Target EV`. The converter applies it for the captured shot or when all imported cameras agree. Supported cameras also store their calculated stops for manual shot changes.
+The converter retains the Blender startup exposure by default. **Set exposure to 0** in Advanced settings (or `-ZeroExposure` in PowerShell) sets the converted scene to zero without changing Blender's startup file. For the calibrated V-Ray 7 Physical Camera Target EV setup, **Apply Max camera exposure** (or `-ApplyMaxCameraExposure`) applies `9.04 − Target EV` for the captured shot or when all imported cameras agree. Supported cameras store their calculated stops even when the option is off.
+
+**Use AgX (no look)** (or `-UseAgX`) overrides the startup view transform for the converted file. **Disable HDRI mesh diffuse rays** (or `-DisableHDRIDiffuse`) disables diffuse visibility for supported converted HDRI emission meshes and preserves their other ray-visibility settings. Both options are off by default.
 
 ## Milestone 1 converter
 

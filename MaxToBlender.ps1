@@ -36,7 +36,7 @@ $customBlend = [Windows.Forms.CheckBox]@{ Text='Choose Blender destination or na
 $toolbar.Controls.Add($customCsv)
 $toolbar.Controls.Add($customBlend)
 
-$settings = [Windows.Forms.TableLayoutPanel]@{ Dock = 'Fill'; ColumnCount = 4; RowCount = 2; Visible=$false }
+$settings = [Windows.Forms.TableLayoutPanel]@{ Dock = 'Fill'; ColumnCount = 4; RowCount = 5; Visible=$false }
 foreach ($width in @(110,0,124,0)) {
     $style = if ($width) { [Windows.Forms.ColumnStyle]::new('Absolute',$width) } else { [Windows.Forms.ColumnStyle]::new('Percent',50) }
     [void]$settings.ColumnStyles.Add($style)
@@ -58,11 +58,27 @@ $max = Add-Setting 0 0 '3ds Max Batch' 'Optional executable path'
 $blender = Add-Setting 0 2 'Blender' 'Optional executable path'
 $material = Add-Setting 1 0 'Material pilot' 'Leave blank to convert supported materials automatically, or enter a comma-separated list of names'
 $bitmap = Add-Setting 1 2 'Bitmap override' 'Optional same-name replacement image for a supported diffuse bitmap'
+$linearDiffuse = Add-Setting 2 0 'Linear diffuse' 'Optional comma-separated V-Ray material names whose diffuse swatches are already linear'
+$linearReflection = Add-Setting 2 2 'Linear reflection' 'Optional comma-separated V-Ray material names whose reflection swatches are already linear'
+$applyExposure = [Windows.Forms.CheckBox]@{ Text='Apply Max camera exposure'; AutoSize=$true }
+$settings.Controls.Add($applyExposure, 0, 3)
+$settings.SetColumnSpan($applyExposure, 2)
+$zeroExposure = [Windows.Forms.CheckBox]@{ Text='Set exposure to 0'; AutoSize=$true }
+$settings.Controls.Add($zeroExposure, 2, 3)
+$settings.SetColumnSpan($zeroExposure, 2)
+$applyExposure.Add_CheckedChanged({ if ($applyExposure.Checked) { $zeroExposure.Checked=$false } })
+$zeroExposure.Add_CheckedChanged({ if ($zeroExposure.Checked) { $applyExposure.Checked=$false } })
+$disableHDRIDiffuse = [Windows.Forms.CheckBox]@{ Text='Disable HDRI mesh diffuse rays'; AutoSize=$true }
+$settings.Controls.Add($disableHDRIDiffuse, 0, 4)
+$settings.SetColumnSpan($disableHDRIDiffuse, 2)
+$useAgX = [Windows.Forms.CheckBox]@{ Text='Use AgX (no look)'; AutoSize=$true }
+$settings.Controls.Add($useAgX, 2, 4)
+$settings.SetColumnSpan($useAgX, 2)
 $script:advancedOpen = $false
 $advanced.Add_Click({
     $script:advancedOpen = !$script:advancedOpen
     $settings.Visible = $script:advancedOpen
-    $layout.RowStyles[1].Height = if ($script:advancedOpen) { 64 } else { 1 }
+    $layout.RowStyles[1].Height = if ($script:advancedOpen) { 160 } else { 1 }
 })
 
 $grid = [Windows.Forms.DataGridView]@{
@@ -211,6 +227,9 @@ function Start-Batch($mode) {
             blendPath=$blend.path; blendFolder=$blend.folder; sources=$sources
             MaxBatch=$max.Text.Trim(); Blender=$blender.Text.Trim()
             MaterialPilot=$material.Text.Trim(); MaterialBitmap=$bitmap.Text.Trim()
+            LinearVRayDiffuse=$linearDiffuse.Text.Trim(); LinearVRayReflection=$linearReflection.Text.Trim()
+            ApplyMaxCameraExposure=$applyExposure.Checked; ZeroExposure=$zeroExposure.Checked
+            DisableHDRIDiffuse=$disableHDRIDiffuse.Checked; UseAgX=$useAgX.Checked
         } | ConvertTo-Json | Set-Content -LiteralPath $path -Encoding UTF8
         $worker=Join-Path $PSScriptRoot 'src\Run-MaxBatch.ps1'
         $script:process=Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList (
@@ -241,7 +260,8 @@ $form.Add_FormClosing({
 if ($SmokeTest) {
     if ($grid.Columns.Count -ne 3 -or !$grid.AllowDrop) { throw 'UI initialization failed' }
     if (!$toolbar.Controls.Contains($openLog)) { throw 'Open log button is missing' }
-    if ($customCsv.Checked -or $customBlend.Checked -or $layout.RowStyles[1].Height -ne 1) {
+    if ($customCsv.Checked -or $customBlend.Checked -or $applyExposure.Checked -or $zeroExposure.Checked -or
+        $disableHDRIDiffuse.Checked -or $useAgX.Checked -or $layout.RowStyles[1].Height -ne 1) {
         throw 'Optional settings must start collapsed and output overrides must start unchecked'
     }
     $form.Dispose()
