@@ -274,3 +274,9 @@ For new decisions record date, status, question, decision, rationale, alternativ
 
 - **Accepted and tested.** Use the exported Dim Distance and Dim Falloff for supported unmapped opaque VRayMtl surfaces. The Cycles raycast approximates the ideal reflected direction and retains 10% of the original shader outside the fade. Preserve the existing Floor calibration. The AHU duct used its source one-foot distance and 0.22 roughness.
 - **Accepted and tested.** Select verified linear diffuse and reflection swatches independently by material. Preserve the default mapping for unselected swatches. Keep Blender startup settings by default and allow explicit overrides for Max camera exposure, zero exposure, AgX without a look, and converted HDRI meshes' diffuse ray visibility. The owner approved the fresh AHU comparison using zero exposure, AgX, and disabled HDRI diffuse rays. The AHU fan-light calibration remains a review-scene adjustment.
+
+### 2026-12-28 — Floorplan defaults
+
+- **Accepted and tested.** Expose Dim Distance and Dim Falloff on supported shader groups and update the ray length and fade interval from those inputs. The `Floor` preset uses roughness 0.20, metalness 0.15, IOR 1.6, dim distance 1.5 m, falloff 2.0, and 20% retention at full distance. The diffuse and reflection swatches were estimated from the owner's screenshot and remain editable.
+- **Accepted and tested.** Opaque, unmapped V-Ray door materials identified by name preserve source diffuse color and start with a matte finish. BLDG07477's exterior door faces already used flat shading.
+- **Accepted and tested.** Use the calibrated Max Target EV exposure plus 0.66 stops for the Floor preset with V-Ray GI off and Filmic / Low Contrast. This yielded +3.70 stops on BLDG07477 against the saved V-Ray reference. Explicit exposure options take precedence.
