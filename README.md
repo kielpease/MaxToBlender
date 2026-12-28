@@ -1,5 +1,7 @@
 # MaxToBlender
 
+Current portable release: [v0.1.0](https://github.com/kielpease/MaxToBlender/releases/tag/v0.1.0).
+
 ## Windows desktop launcher
 
 To move the converter to another Windows machine, extract the full ZIP to a folder and run `MaxToBlender.vbs` from that folder. The target machine needs working 3ds Max Batch and Blender installations. Install the Max plugins required by your scenes, such as V-Ray, and make their external textures and HDRIs available. Use **Advanced settings** if your executable paths differ from the defaults.
