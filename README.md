@@ -1,6 +1,6 @@
 # MaxToBlender
 
-Current portable release: [v0.1.1](https://github.com/kielpease/MaxToBlender/releases/tag/v0.1.1).
+Current portable release: [v0.1.2](https://github.com/kielpease/MaxToBlender/releases/tag/v0.1.2).
 
 ## Windows desktop launcher
 
