@@ -52,3 +52,8 @@ Reference EXRs and measurement scripts are archived locally under `local-review-
 
 - BLDG07477 validated in Blender 5.2.5 with editable distance and falloff, the approved Floor preset, and matte exterior doors. The floor color swatches were estimated from the supplied screenshot. See the README for preset values and scope.
 - The saved BLDG07477 Max V-Ray beauty image was used for the Filmic / Low Contrast exposure calibration. Its GI-off conversion used +3.70 stops. The Max shot did not identify an active camera, so the comparison used the imported `PhysCamera002`. The floorplan bitmap was remapped to the local `ref` folder. The source HDRI was unresolved.
+
+## Source-driven reflection dimming, December 31, 2026
+
+- The approved mapping replaces the named Floor shader preset with exported V-Ray settings. BLDG07477 now uses its source 2.286 m distance and 0.9 falloff. The floorplan exposure calibration remains separate.
+- Verified reconversion of BLDG07477 and fixtures for a renamed textured material, a textured material with dimming off, and solid glass. The exact user template file was outside this validation.

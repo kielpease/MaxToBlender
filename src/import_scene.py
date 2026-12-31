@@ -686,9 +686,10 @@ def build_arnold_standard_surface(material, node, report):
              "source metadata.", node["source_id"])
 
 
-def add_reflection_fade_controls(surface_group, ray, fade, distance, falloff):
+def add_reflection_fade_controls(surface_group, ray, fade, distance, falloff, enabled):
     group = surface_group.node_tree
     for name, value, minimum, maximum, description in (
+        ("Dim Amount", float(enabled), 0.0, 1.0, "0 keeps the original shader, 1 applies distance falloff"),
         ("Dim Distance (m)", distance, 0.0001, 1e6, "Distance at which the reflection fade reaches its limit"),
         ("Dim Falloff", falloff, 0.0001, max(2.0, falloff), "Fraction of the distance over which the reflection fades"),
     ):
@@ -701,7 +702,7 @@ def add_reflection_fade_controls(surface_group, ray, fade, distance, falloff):
 
     inputs = group.nodes.new("NodeGroupInput")
     inputs.location = (-850, -1050)
-    socket_names = {"Dim Distance (m)", "Dim Falloff"}
+    socket_names = {"Dim Amount", "Dim Distance (m)", "Dim Falloff", "Diffuse Color", "Metalness", "Normal"}
     for socket in inputs.outputs:
         socket.hide = socket.name not in socket_names
     distance_input = inputs.outputs["Dim Distance (m)"]
@@ -720,9 +721,10 @@ def add_reflection_fade_controls(surface_group, ray, fade, distance, falloff):
     group.links.new(distance_input, ray.inputs["Length"])
     group.links.new(distance_input, fade.inputs["From Max"])
     group.links.new(start_distance.outputs[0], fade.inputs["From Min"])
+    return inputs
 
 
-def apply_reflection_fade(surface_group, distance, falloff, metalness, retained_strength):
+def apply_reflection_fade(surface_group, distance, falloff, enabled, transmissive):
     group = surface_group.node_tree
     nodes, links = group.nodes, group.links
     shader = next(node for node in nodes if node.type == "BSDF_PRINCIPLED")
@@ -759,19 +761,40 @@ def apply_reflection_fade(surface_group, distance, falloff, metalness, retained_
     fade.inputs["To Min"].default_value = 1
     fade.inputs["To Max"].default_value = 0
     links.new(ray.outputs["Hit Distance"], fade.inputs["Value"])
-    add_reflection_fade_controls(surface_group, ray, fade, distance, falloff)
+    inputs = add_reflection_fade_controls(surface_group, ray, fade, distance, falloff, enabled)
     gate = node("ShaderNodeMath", "Fade the reflection", (215, -585))
     gate.operation = "MULTIPLY"
     links.new(ray.outputs["Is Hit"], gate.inputs[0])
     links.new(fade.outputs[0], gate.inputs[1])
-    no_reflection = node("ShaderNodeBsdfDiffuse", "Diffuse beyond the reflection range", (430, -730))
-    color = surface_group.inputs["Diffuse Color"].default_value
-    no_reflection.inputs["Color"].default_value = (*(c * (1 - metalness) for c in color[:3]), 1)
-    mix = node("ShaderNodeMixShader", "Apply reflection falloff", (650, 100))
-    strength = node("ShaderNodeMapRange", f"Retain {retained_strength:.0%} at full distance", (410, -540))
-    strength.inputs["To Min"].default_value = retained_strength
+    strength = node("ShaderNodeMapRange", "Retain 10% at full distance", (410, -540))
+    strength.inputs["To Min"].default_value = 0.1
     links.new(gate.outputs[0], strength.inputs["Value"])
-    links.new(strength.outputs[0], mix.inputs[0])
+    amount = node("ShaderNodeMixRGB", "Blend reflection dimming amount", (625, -540))
+    amount.inputs[1].default_value = (1, 1, 1, 1)
+    links.new(inputs.outputs["Dim Amount"], amount.inputs[0])
+    links.new(strength.outputs[0], amount.inputs[2])
+    if transmissive:
+        specular = shader.inputs["Specular IOR Level"]
+        scale = node("ShaderNodeMath", "Fade glass specular level", (840, -540))
+        scale.operation = "MULTIPLY"
+        links.new(specular.links[0].from_socket, scale.inputs[0])
+        links.new(amount.outputs[0], scale.inputs[1])
+        links.new(scale.outputs[0], specular)
+        return
+    no_reflection = node("ShaderNodeBsdfDiffuse", "Diffuse beyond the reflection range", (430, -730))
+    dielectric = node("ShaderNodeMath", "Diffuse fraction", (20, -1040))
+    dielectric.operation = "SUBTRACT"
+    dielectric.inputs[0].default_value = 1.0
+    links.new(inputs.outputs["Metalness"], dielectric.inputs[1])
+    diffuse_color = node("ShaderNodeVectorMath", "Scale diffuse color", (230, -1040))
+    diffuse_color.operation = "SCALE"
+    links.new(inputs.outputs["Diffuse Color"], diffuse_color.inputs[0])
+    links.new(dielectric.outputs[0], diffuse_color.inputs["Scale"])
+    links.new(diffuse_color.outputs["Vector"], no_reflection.inputs["Color"])
+    if "Normal" in inputs.outputs:
+        links.new(inputs.outputs["Normal"], no_reflection.inputs["Normal"])
+    mix = node("ShaderNodeMixShader", "Apply reflection falloff", (650, 100))
+    links.new(amount.outputs[0], mix.inputs[0])
     links.new(no_reflection.outputs[0], mix.inputs[1])
     links.new(shader.outputs[0], mix.inputs[2])
     output = next(node for node in nodes if node.type == "GROUP_OUTPUT")
@@ -780,7 +803,7 @@ def apply_reflection_fade(surface_group, distance, falloff, metalness, retained_
 
 
 def build_material_pilot(material, node, report, allow_missing_bitmaps, unit, diffuse_metal_base=False,
-                         linear_vray_diffuse=False, floor_reflection_fade=False, linear_vray_reflection=False):
+                         linear_vray_diffuse=False, linear_vray_reflection=False):
     source = node["material_definition"]
     params = source["params"]
     material["max_material_source_id"] = node["material_ref"]
@@ -881,24 +904,19 @@ def build_material_pilot(material, node, report, allow_missing_bitmaps, unit, di
         ior = float(params["reflection_ior"] if params["reflection_lockior"] == "false" else params["refraction_ior"])
     use_linear_diffuse = linear_vray_diffuse and not glass and not supported_map and not use_tiles
     diffuse_metal_base = diffuse_metal_base or (
-        metallic > 0 and not glass and not source["maps"] and not floor_reflection_fade
+        metallic > 0 and not glass and not source["maps"]
     )
     diffuse = refraction if glass else material_rgb(params["diffuse"], source_is_linear=use_linear_diffuse)
     if use_linear_diffuse:
         material["max_diffuse_color_encoding"] = "linear"
         add_note(report, "approximation", "Selected V-Ray diffuse swatch is treated as linear RGB.",
                  node["source_id"])
-    floor_preset = floor_reflection_fade and not (standard or glass or source["maps"])
     matte_door = (
-        not (standard or glass or source["maps"]) and not floor_preset
+        not (standard or glass or source["maps"])
         and re.search(r"(?:^|[^a-z])doors?(?:ext(?:erior)?|int(?:erior)?)?(?:$|[^a-z])",
                       node["material"][0], re.IGNORECASE)
     )
-    if floor_preset:
-        diffuse, reflect = linear_rgb((74, 91, 127)), linear_rgb((210, 210, 210))
-        metallic, roughness, ior = 0.15, 0.20, 1.6
-        material["max_floor_material_preset"] = True
-    elif matte_door:
+    if matte_door:
         reflect, metallic = (0, 0, 0), 0.0
         coat, sheen = 0.0, (0, 0, 0)
         material["max_matte_door_preset"] = True
@@ -955,23 +973,27 @@ def build_material_pilot(material, node, report, allow_missing_bitmaps, unit, di
                  "strength and tint. Fresnel overrides remain source metadata.",
                  node["source_id"])
     color_input.default_value = (*diffuse, 1)
-    if not (standard or matte_door) and (floor_preset or params.get("reflection_dimdistance_on") == "true"):
-        distance, falloff = (1.5, 2.0) if floor_preset else (
-            float(params.get("reflection_dimdistance", 0)) * unit,
-            float(params.get("reflection_dimdistance_falloff", 0)),
-        )
-        if glass or source["maps"] or not (math.isfinite(distance) and distance > 0 and 0 < falloff <= 2):
-            add_note(report, "unsupported", "V-Ray reflection distance is retained as metadata for mapped or "
-                     "transmissive materials and unsupported fade ranges.", node["source_id"])
-        elif hasattr(bpy.types, "ShaderNodeRaycast"):
-            retained_strength = 0.2 if floor_preset else 0.1
-            apply_reflection_fade(shader, distance, falloff, metallic, retained_strength)
+    dim_requested = params.get("reflection_dimdistance_on") == "true"
+    if not standard and hasattr(bpy.types, "ShaderNodeRaycast"):
+        distance = float(params.get("reflection_dimdistance", 0)) * unit
+        falloff = float(params.get("reflection_dimdistance_falloff", 0))
+        valid_distance = math.isfinite(distance) and distance > 0
+        valid_falloff = math.isfinite(falloff) and 0 < falloff <= 2
+        enabled = dim_requested and valid_distance and valid_falloff and not matte_door
+        apply_reflection_fade(shader, distance if valid_distance else 1.5, falloff if valid_falloff else 1.0,
+                              enabled, glass)
+        if enabled:
             add_note(report, "approximation", f"V-Ray reflection distance uses a Cycles Raycast fade over "
-                     f"{distance:.3f} m with source falloff {falloff:g} and {retained_strength:.0%} retained "
-                     "at full distance. The probe follows the ideal reflected ray.", node["source_id"])
-        else:
-            add_note(report, "unsupported", "This Blender version lacks the shader Raycast node. "
-                     "V-Ray reflection distance and falloff are retained as source metadata.", node["source_id"])
+                     f"{distance:.3f} m with source falloff {falloff:g}. "
+                     + ("The fade scales glass specular level and preserves transmission." if glass else
+                        "The probe follows the ideal reflected ray and retains 10% of the shader at full distance."),
+                     node["source_id"])
+        elif dim_requested and not (valid_distance and valid_falloff):
+            add_note(report, "unsupported", "Unsupported V-Ray reflection fade range. The editable fade starts off.",
+                     node["source_id"])
+    elif dim_requested and not standard:
+        add_note(report, "unsupported", "Reflection dimming without the Cycles Raycast node remains source metadata.",
+                 node["source_id"])
 
     if use_tiles:
         shader.location = (285, 155)
@@ -2106,7 +2128,7 @@ def main():
     for asset in package["assets"]:
         if not asset["resolved"] and asset["type"].lower().lstrip("#") != "renderoutput":
             add_note(report, "missing", f"Asset did not resolve in the extraction session: {asset['source']}")
-    material_options = {"floor": {"floor_reflection_fade": True}}
+    material_options = {}
     for key in ("diffuse_metal_base", "linear_vray_diffuse", "linear_vray_reflection"):
         for name in getattr(options, key).split(","):
             if name.strip():
@@ -2126,12 +2148,14 @@ def main():
           and "available_max_camera_exposure_stops" in report
           and bpy.context.scene.view_settings.view_transform == "Filmic"
           and bpy.context.scene.view_settings.look == "Low Contrast"
-          and any(material.get("max_floor_material_preset") for material in bpy.data.materials)):
+          and any(material.name.casefold() == "floor" and
+                  material.get("max_material_mapping") == "principled_opaque_pilot"
+                  for material in bpy.data.materials)):
         value = round(report["available_max_camera_exposure_stops"] + 0.66, 6)
         bpy.context.scene.view_settings.exposure = value
         report["cycles_floorplan_exposure_stops"] = value
         add_note(report, "approximation", "Floorplan exposure uses the calibrated Max Target EV plus a 0.66-stop "
-                 "adjustment for the Filmic Low Contrast floor preset with V-Ray GI off.")
+                 "adjustment for the Filmic Low Contrast floorplan with V-Ray GI off.")
     if "FINISHED" not in bpy.ops.wm.save_as_mainfile(filepath=str(options.blend.resolve())):
         raise RuntimeError("Blender failed to save")
     if "FINISHED" not in bpy.ops.wm.open_mainfile(filepath=str(options.blend.resolve()), load_ui=False):

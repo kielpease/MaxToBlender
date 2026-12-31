@@ -280,3 +280,7 @@ For new decisions record date, status, question, decision, rationale, alternativ
 - **Accepted and tested.** Expose Dim Distance and Dim Falloff on supported shader groups and update the ray length and fade interval from those inputs. The `Floor` preset uses roughness 0.20, metalness 0.15, IOR 1.6, dim distance 1.5 m, falloff 2.0, and 20% retention at full distance. The diffuse and reflection swatches were estimated from the owner's screenshot and remain editable.
 - **Accepted and tested.** Opaque, unmapped V-Ray door materials identified by name preserve source diffuse color and start with a matte finish. BLDG07477's exterior door faces already used flat shading.
 - **Accepted and tested.** Use the calibrated Max Target EV exposure plus 0.66 stops for the Floor preset with V-Ray GI off and Filmic / Low Contrast. This yielded +3.70 stops on BLDG07477 against the saved V-Ray reference. Explicit exposure options take precedence.
+
+### 2026-12-31 — Source-driven reflection dimming
+
+- **Accepted and tested.** Remove the material-name override from the Floor shader. Supported VRayMtl groups expose editable Dim Amount, Dim Distance, and Dim Falloff. Enable the fade only when the source enables it and provides supported values. Textured surfaces carry their connected diffuse color into the fade. Solid glass fades specular level while preserving transmission. The separate floorplan exposure calibration stays in place.
