@@ -478,7 +478,7 @@ def has_bitmap_uv_link(socket, uv_name):
     return True
 
 
-def bitmap_texture(tree, bitmap, image_path, colorspace, y):
+def bitmap_texture(tree, bitmap, image_path, colorspace, y, active_render_uv=False):
     image = next((image for image in bpy.data.images if image.source == "FILE"
                   and image.colorspace_settings.name == colorspace
                   and Path(bpy.path.abspath(image.filepath)) == image_path), None)
@@ -488,14 +488,22 @@ def bitmap_texture(tree, bitmap, image_path, colorspace, y):
     if not image.packed_file:
         image.pack()
     coords = tree.nodes.new("ShaderNodeUVMap")
-    coords.uv_map = f"Max UV {bitmap['channel']}"
+    uv_name = f"Max UV {bitmap['channel']}"
+    # An empty UV Map name follows the mesh's render UV layer. Keep the source name for reporting.
+    coords.uv_map = "" if active_render_uv else uv_name
     transform = bitmap.get("uv_transform")
     coords.location = (-980 if transform else -650, y)
     texture = tree.nodes.new("ShaderNodeTexImage")
     texture.image = image
     texture.location = (-180 if transform else -400, y)
     tree.links.new(bitmap_uv_output(tree, coords, transform, y), texture.inputs["Vector"])
-    return texture, coords.uv_map
+    return texture, uv_name
+
+
+def bitmap_uses_active_render_uv(source):
+    channels = {source[role]["channel"] for role in
+                ("bitmap", "normal_bitmap", "bump_bitmap", "gloss_bitmap", "tiles") if role in source}
+    return channels == {1}
 
 
 def supports_bitmap_coordinates(bitmap):
@@ -1003,8 +1011,11 @@ def build_material_pilot(material, node, report, allow_missing_bitmaps, unit, di
         material["max_tiles_uv"] = uv_name
         add_note(report, "approximation", "Max Tiles uses an editable stacked Brick Texture with source UVs and colors. "
                  "Grout width is approximate; random color and fade variance remain source metadata.", node["source_id"])
+    active_render_uv = bitmap_uses_active_render_uv(source)
+    if active_render_uv and (supported_map or bump_path is not None or gloss_path is not None):
+        material["max_bitmap_uv_mode"] = "active_render"
     if supported_map:
-        texture, uv_name = bitmap_texture(tree, bitmap, image_path, "sRGB", 150)
+        texture, uv_name = bitmap_texture(tree, bitmap, image_path, "sRGB", 150, active_render_uv)
         tree.links.new(bitmap_color_output(tree, texture, bitmap), color_input)
         material["max_diffuse_bitmap_uv"] = uv_name
         if bitmap["resolved"] and Path(bitmap["path"]) != image_path:
@@ -1013,9 +1024,10 @@ def build_material_pilot(material, node, report, allow_missing_bitmaps, unit, di
         add_note(report, "approximation", "Diffuse bitmap is packed as sRGB with Blender's linear texture filtering.",
                  node["source_id"])
     if bump_path is not None:
-        texture, uv_name = bitmap_texture(tree, bump, bump_path, "Non-Color", -420)
+        texture, uv_name = bitmap_texture(tree, bump, bump_path, "Non-Color", -420, active_render_uv)
     if bump_path is not None and normal:
-        tree.links.new(normal_bitmap_output(tree, texture, uv_name, normal), shader.inputs["Normal"])
+        tree.links.new(normal_bitmap_output(tree, texture, "" if active_render_uv else uv_name, normal),
+                       shader.inputs["Normal"])
         material["max_normal_bitmap_uv"] = uv_name
         add_note(report, "approximation", "Max tangent-space Normal Bump uses Blender's tangent basis. "
                  "The saved green-channel setting and bitmap UV channel are preserved.", node["source_id"])
@@ -1033,7 +1045,7 @@ def build_material_pilot(material, node, report, allow_missing_bitmaps, unit, di
                  "Bump distance uses an editable 1 mm reference rather than a calibrated V-Ray depth.",
                  node["source_id"])
     if gloss_path is not None:
-        texture, uv_name = bitmap_texture(tree, gloss, gloss_path, "Non-Color", -1050)
+        texture, uv_name = bitmap_texture(tree, gloss, gloss_path, "Non-Color", -1050, active_render_uv)
         texture.label = "Max reflection glossiness or roughness"
         value = texture.outputs["Color"]
         if params["brdf_useroughness"] != "true":
@@ -1167,6 +1179,8 @@ def mesh_from_node(node, unit, materials, report, allow_missing_bitmaps, materia
         if any(coord[2] for coords in faces.values() for coord in coords):
             add_note(report, "approximation", f"Blender UV channel {channel} uses two components. W remains in the package.",
                      node["source_id"])
+    if uv := mesh.uv_layers.get("Max UV 1"):
+        uv.active_render = True
     return mesh
 
 
@@ -1864,6 +1878,11 @@ def validate(package, report):
                 material = slot.material
                 if material is None:
                     continue
+                active_render_uv = material.get("max_bitmap_uv_mode") == "active_render"
+                if active_render_uv:
+                    uv = obj.data.uv_layers.get("Max UV 1")
+                    if uv is None or not uv.active_render:
+                        add_note(report, "failure", "Max UV 1 is missing or is not the active render UV layer.", handle)
                 if "max_tiles_uv" in material:
                     uv_name = material["max_tiles_uv"]
                     if obj.data.uv_layers.get(uv_name) is None or not any(
@@ -1881,7 +1900,8 @@ def validate(package, report):
                 if "max_normal_bitmap_uv" in material:
                     uv_name = material["max_normal_bitmap_uv"]
                     if obj.data.uv_layers.get(uv_name) is None or not any(
-                        normal.type == "NORMAL_MAP" and normal.space == "TANGENT" and normal.uv_map == uv_name
+                        normal.type == "NORMAL_MAP" and normal.space == "TANGENT"
+                        and normal.uv_map == ("" if active_render_uv else uv_name)
                         and normal.inputs["Color"].is_linked and normal.outputs["Normal"].is_linked
                         for normal in material.node_tree.nodes
                     ):
@@ -1890,7 +1910,7 @@ def validate(package, report):
                     uv_name = material["max_bump_bitmap_uv"]
                     if obj.data.uv_layers.get(uv_name) is None or not any(
                         link.to_node.type == "BUMP" and link.to_socket.name == "Height"
-                        and packed_bitmap_feeds(link.to_socket, uv_name, "Non-Color")
+                        and packed_bitmap_feeds(link.to_socket, "" if active_render_uv else uv_name, "Non-Color")
                         and any(normal.to_socket.name == "Normal" and normal.to_node.type in {"GROUP", "BSDF_PRINCIPLED"}
                                 for normal in link.to_node.outputs["Normal"].links)
                         for link in material.node_tree.links
@@ -1922,7 +1942,7 @@ def validate(package, report):
                     (
                         (link.to_node.type == "BSDF_PRINCIPLED" and link.to_socket.name == "Base Color")
                         or (link.to_node.type == "GROUP" and link.to_socket.name == "Diffuse Color")
-                    ) and packed_bitmap_feeds(link.to_socket, uv_name, "sRGB")
+                    ) and packed_bitmap_feeds(link.to_socket, "" if active_render_uv else uv_name, "sRGB")
                     for link in material.node_tree.links
                 ):
                     add_note(report, "failure", "Packed diffuse bitmap or source UV binding was not retained.", handle)
